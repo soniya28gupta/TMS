@@ -160,6 +160,9 @@ export function start() {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[process] unhandled rejection (kept server alive):', reason);
+  });
 
   return server;
 }

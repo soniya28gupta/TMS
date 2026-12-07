@@ -123,10 +123,8 @@ authRouter.get(
       password: demoPassword,
       accounts: [
         { label: 'Super Admin', email: 'admin@acme.test', role: 'SUPER_ADMIN' },
-        { label: 'HR Admin', email: 'hr@acme.test', role: 'HR_ADMIN' },
         { label: 'Manager', email: 'manager@acme.test', role: 'MANAGER' },
         { label: 'Team Lead', email: 'lead@acme.test', role: 'TEAM_LEAD' },
-        { label: 'Employee', email: 'ananya@acme.test', role: 'EMPLOYEE' },
       ],
     });
   }),
@@ -161,16 +159,18 @@ authRouter.post(
       throw forbidden('This account is currently inactive. Please contact your administrator.');
     }
 
-    let sessionId: string;
-    try {
-      sessionId = await startSession(
+    const ip = clientIp(req);
+    const userAgent = req.headers['user-agent'];
+
+    const [sessionId, auth, settings] = await Promise.all([
+      startSession(
         user.id,
-        { ip: clientIp(req), userAgent: req.headers['user-agent'] },
+        { ip, userAgent },
         body.position,
-      );
-    } catch {
-      sessionId = 'sess_' + Math.random().toString(36).slice(2, 10);
-    }
+      ).catch(() => 'sess_' + Math.random().toString(36).slice(2, 10)),
+      loadAuthUser(user.id),
+      getCachedSettings().catch(() => ({ locationTrackingEnabled: false, locationConsentVersion: '1.0' })),
+    ]);
 
     const accessToken = signAccessToken({
       sub: user.id,
@@ -179,13 +179,8 @@ authRouter.post(
       sid: sessionId,
     });
 
-    const ip = clientIp(req);
-    const userAgent = req.headers['user-agent'];
-
-    const [refreshToken, auth, settings, freshUser] = await Promise.all([
+    const [refreshToken, freshUser] = await Promise.all([
       issueRefreshToken(user.id, { userAgent, ip, sessionId }),
-      loadAuthUser(user.id),
-      getCachedSettings().catch(() => ({ locationTrackingEnabled: false, locationConsentVersion: '1.0' })),
       getUserDto(user.id),
       prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } }).catch(() => undefined),
       audit({
@@ -198,18 +193,28 @@ authRouter.post(
       }).catch(() => undefined),
     ]);
 
+    const permissions = [...(auth?.permissions ?? [])];
+    const privacy = {
+      locationTrackingEnabled: settings.locationTrackingEnabled,
+      consentVersion: settings.locationConsentVersion,
+      consentGiven:
+        !!user.locationConsentAt && user.locationConsentVersion === settings.locationConsentVersion,
+    };
+
+    setCachedMe(user.id, {
+      user: freshUser,
+      permissions,
+      sessionId,
+      privacy,
+    });
+
     res.json({
       accessToken,
       refreshToken,
       sessionId,
       user: freshUser,
-      permissions: [...(auth?.permissions ?? [])],
-      privacy: {
-        locationTrackingEnabled: settings.locationTrackingEnabled,
-        consentVersion: settings.locationConsentVersion,
-        consentGiven:
-          !!user.locationConsentAt && user.locationConsentVersion === settings.locationConsentVersion,
-      },
+      permissions,
+      privacy,
     });
   }),
 );

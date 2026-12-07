@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
-import { api, ApiError, isTokenExpired, tokens } from '../lib/api';
+import { ApiError, isTokenExpired, tokens } from '../lib/api';
 import { Button, ErrorNote, Field, Input } from '../components/ui';
 
 interface TestAccount {
@@ -12,10 +12,8 @@ interface TestAccount {
 
 const DEFAULT_ACCOUNTS: TestAccount[] = [
   { label: 'Super Admin', email: 'admin@acme.test', role: 'SUPER_ADMIN' },
-  { label: 'HR Admin', email: 'hr@acme.test', role: 'HR_ADMIN' },
   { label: 'Manager', email: 'manager@acme.test', role: 'MANAGER' },
   { label: 'Team Lead', email: 'lead@acme.test', role: 'TEAM_LEAD' },
-  { label: 'Employee', email: 'ananya@acme.test', role: 'EMPLOYEE' },
 ];
 
 export default function Login() {

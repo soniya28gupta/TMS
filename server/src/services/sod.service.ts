@@ -119,12 +119,14 @@ export async function todaysTasksFor(userId: string, date: string, timezone: str
 export async function ensureSodForUser(userId: string, date: string, ctx?: DayContext) {
   const context = ctx ?? (await loadDayContext());
 
-  let sod = await prisma.sod.findUnique({
-    where: { userId_date: { userId, date } },
-    include: SOD_INCLUDE,
-  });
-
-  const skipReason = await nonWorkingReason(userId, date, context);
+  const [initialSod, skipReason] = await Promise.all([
+    prisma.sod.findUnique({
+      where: { userId_date: { userId, date } },
+      include: SOD_INCLUDE,
+    }),
+    nonWorkingReason(userId, date, context),
+  ]);
+  let sod = initialSod;
 
   if (!sod) {
     try {

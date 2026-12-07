@@ -9,9 +9,17 @@ import { authenticate, currentUser, requirePermission } from '../auth/middleware
 import { can } from '../auth/rbac';
 import { getSettings, updateSettings } from '../services/settings.service';
 import { auditFromRequest } from '../services/audit.service';
+import { invalidateLeaveMetaCache } from './leave.routes';
 
 export const orgRouter = Router();
 orgRouter.use(authenticate);
+
+const ORG_CACHE_TTL_MS = 30_000;
+const orgCache = new Map<string, { expiresAt: number; payload: unknown }>();
+
+export function invalidateOrgCache(): void {
+  orgCache.clear();
+}
 
 // ---------------------------------------------------------------------------
 // Departments
@@ -20,6 +28,12 @@ orgRouter.use(authenticate);
 orgRouter.get(
   '/departments',
   handler(async (_req, res) => {
+    const now = Date.now();
+    const hit = orgCache.get('departments');
+    if (hit && hit.expiresAt > now) {
+      res.json(hit.payload);
+      return;
+    }
     const rows = await prisma.department.findMany({
       include: {
         head: { select: { id: true, firstName: true, lastName: true } },
@@ -27,7 +41,9 @@ orgRouter.get(
       },
       orderBy: { name: 'asc' },
     });
-    res.json({ data: rows });
+    const payload = { data: rows };
+    orgCache.set('departments', { expiresAt: now + ORG_CACHE_TTL_MS, payload });
+    res.json(payload);
   }),
 );
 
@@ -45,6 +61,7 @@ orgRouter.post(
       req.body,
     );
     const created = await prisma.department.create({ data: { ...body, code: body.code.toUpperCase() } });
+    invalidateOrgCache();
     await auditFromRequest(req, { action: 'department.create', entity: 'Department', entityId: created.id });
     res.status(201).json({ data: created });
   }),
@@ -64,6 +81,7 @@ orgRouter.patch(
       req.body,
     );
     const updated = await prisma.department.update({ where: { id: req.params.id }, data: body });
+    invalidateOrgCache();
     res.json({ data: updated });
   }),
 );
@@ -76,6 +94,13 @@ orgRouter.get(
   '/teams',
   handler(async (req, res) => {
     const q = parse(z.object({ departmentId: z.string().optional() }), req.query);
+    const key = `teams:${q.departmentId ?? ''}`;
+    const now = Date.now();
+    const hit = orgCache.get(key);
+    if (hit && hit.expiresAt > now) {
+      res.json(hit.payload);
+      return;
+    }
     const rows = await prisma.team.findMany({
       where: q.departmentId ? { departmentId: q.departmentId } : {},
       include: {
@@ -89,7 +114,9 @@ orgRouter.get(
       },
       orderBy: { name: 'asc' },
     });
-    res.json({ data: rows });
+    const payload = { data: rows };
+    orgCache.set(key, { expiresAt: now + ORG_CACHE_TTL_MS, payload });
+    res.json(payload);
   }),
 );
 
@@ -115,6 +142,7 @@ orgRouter.post(
         data: memberIds.map((userId) => ({ teamId: created.id, userId })),
       });
     }
+    invalidateOrgCache();
     await auditFromRequest(req, { action: 'team.create', entity: 'Team', entityId: created.id });
     res.status(201).json({ data: created });
   }),
@@ -145,6 +173,7 @@ orgRouter.patch(
         });
       }
     }
+    invalidateOrgCache();
     res.json({ data: updated });
   }),
 );
@@ -156,11 +185,17 @@ orgRouter.patch(
 orgRouter.get(
   '/roles',
   handler(async (_req, res) => {
+    const now = Date.now();
+    const hit = orgCache.get('roles');
+    if (hit && hit.expiresAt > now) {
+      res.json(hit.payload);
+      return;
+    }
     const roles = await prisma.role.findMany({
       include: { permissions: true, _count: { select: { users: true } } },
       orderBy: { rank: 'asc' },
     });
-    res.json({
+    const payload = {
       data: roles.map((role) => ({
         id: role.id,
         key: role.key,
@@ -173,7 +208,9 @@ orgRouter.get(
         permissions: role.permissions.map((p) => p.permission),
       })),
       catalogue: PERMISSION_CATALOGUE,
-    });
+    };
+    orgCache.set('roles', { expiresAt: now + ORG_CACHE_TTL_MS, payload });
+    res.json(payload);
   }),
 );
 
@@ -206,6 +243,7 @@ orgRouter.post(
         permissions: { create: body.permissions.map((permission) => ({ permission })) },
       },
     });
+    invalidateOrgCache();
     await auditFromRequest(req, { action: 'role.create', entity: 'Role', entityId: role.id });
     res.status(201).json({ data: role });
   }),
@@ -254,6 +292,7 @@ orgRouter.patch(
       },
       include: { permissions: true },
     });
+    invalidateOrgCache();
 
     await auditFromRequest(req, {
       action: 'role.update',
@@ -278,6 +317,7 @@ orgRouter.delete(
     if (role._count.users > 0) throw badRequest('Move the assigned employees to another role first');
 
     await prisma.role.delete({ where: { id: role.id } });
+    invalidateOrgCache();
     res.json({ ok: true });
   }),
 );
@@ -300,6 +340,7 @@ orgRouter.post(
       req.body,
     );
     const created = await prisma.holiday.create({ data: body });
+    invalidateLeaveMetaCache();
     res.status(201).json({ data: created });
   }),
 );
@@ -309,6 +350,7 @@ orgRouter.delete(
   requirePermission('holiday.manage'),
   handler(async (req, res) => {
     await prisma.holiday.delete({ where: { id: req.params.id } });
+    invalidateLeaveMetaCache();
     res.json({ ok: true });
   }),
 );
@@ -339,6 +381,7 @@ orgRouter.post(
       req.body,
     );
     const created = await prisma.leaveType.create({ data: { ...body, code: body.code.toUpperCase() } });
+    invalidateLeaveMetaCache();
     res.status(201).json({ data: created });
   }),
 );
@@ -360,7 +403,9 @@ orgRouter.patch(
       }),
       req.body,
     );
-    res.json({ data: await prisma.leaveType.update({ where: { id: req.params.id }, data: body }) });
+    const updated = await prisma.leaveType.update({ where: { id: req.params.id }, data: body });
+    invalidateLeaveMetaCache();
+    res.json({ data: updated });
   }),
 );
 

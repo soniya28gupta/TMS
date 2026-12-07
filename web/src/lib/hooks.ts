@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api, getCachedData } from './api';
+import { ApiError, api, getCachedData, subscribeCache } from './api';
 
 type FetchState<T> = {
   data: T | null;
@@ -33,10 +33,16 @@ export function useApi<T>(path: string | null, deps: unknown[] = []): FetchState
     const cached = getCachedData<T>(path);
     if (cached) {
       setData(cached);
+      setLoading(false);
     } else {
       setLoading(true);
     }
     setError(null);
+
+    const unsubscribe = subscribeCache<T>(path, (fresh) => {
+      if (requestId !== latest.current) return;
+      setData(fresh);
+    });
 
     api
       .get<T>(path, controller.signal)
@@ -52,7 +58,10 @@ export function useApi<T>(path: string | null, deps: unknown[] = []): FetchState
         if (requestId === latest.current) setLoading(false);
       });
 
-    return () => controller.abort();
+    return () => {
+      unsubscribe();
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path, nonce, ...deps]);
 
@@ -60,12 +69,15 @@ export function useApi<T>(path: string | null, deps: unknown[] = []): FetchState
   return { data, loading, error, reload, setData };
 }
 
-/** Wraps a mutating call with loading + error state and a friendly message. */
+/** Wraps a mutating call with loading + error state, friendly message, and double-tap protection. */
 export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const busyRef = useRef(false);
 
   const run = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | null> => {
+    if (busyRef.current) return null;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -74,6 +86,7 @@ export function useAction() {
       setError(err instanceof ApiError ? err.message : 'Something went wrong');
       return null;
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, []);

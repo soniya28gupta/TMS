@@ -10,6 +10,7 @@ import { assertCanTouchUser, userScopeFilter } from '../auth/rbac';
 import { checkIn, checkOut, todayAttendance } from '../services/attendance.service';
 import { canSeeCoordinates, redactLocation } from '../services/geo.service';
 import { getSettings } from '../services/settings.service';
+import { invalidateDashboardCache } from './dashboard.routes';
 import { clientIp, auditFromRequest } from '../services/audit.service';
 import { notify, notifyMany, supervisorsOf } from '../services/notification.service';
 
@@ -51,6 +52,7 @@ attendanceRouter.post(
       req.body ?? {},
     );
     const record = await checkIn(user.id, { ip: clientIp(req), ...body });
+    invalidateDashboardCache(user.id);
     res.json({ data: record, locationCaptured: record.checkInLatitude !== null });
   }),
 );
@@ -65,6 +67,7 @@ attendanceRouter.post(
       req.body ?? {},
     );
     const record = await checkOut(user.id, { ip: clientIp(req), ...body });
+    invalidateDashboardCache(user.id);
     const workedHours =
       record.workedMinutes > 0
         ? minutesToHours(record.workedMinutes)
@@ -107,7 +110,7 @@ attendanceRouter.get(
       ...(q.status && q.status.trim() ? { status: { in: q.status.split(',').filter(Boolean) } } : {}),
     };
 
-    const [rows, total] = await Promise.all([
+    const [rows, total, summary] = await Promise.all([
       prisma.attendance.findMany({
         where,
         include: {
@@ -117,14 +120,13 @@ attendanceRouter.get(
         ...skipTake(q.page, q.pageSize),
       }),
       prisma.attendance.count({ where }),
+      prisma.attendance.groupBy({
+        by: ['status'],
+        where,
+        _count: { _all: true },
+        _sum: { workedMinutes: true },
+      }),
     ]);
-
-    const summary = await prisma.attendance.groupBy({
-      by: ['status'],
-      where,
-      _count: { _all: true },
-      _sum: { workedMinutes: true },
-    });
 
     // Coordinates are stripped for anyone without location rights over that
     // employee; the "was it captured / inside the geofence" signals survive.
@@ -183,6 +185,7 @@ attendanceRouter.patch(
       entityId: updated.id,
       meta: body,
     });
+    invalidateDashboardCache(existing.userId);
     res.json({ data: updated });
   }),
 );

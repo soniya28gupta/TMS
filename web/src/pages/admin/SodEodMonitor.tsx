@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { PageHeader } from '../../components/Layout';
 import {
   Avatar,
@@ -13,33 +13,45 @@ import {
   Spinner,
   Textarea,
 } from '../../components/ui';
-import { api, queryString } from '../../lib/api';
+import { api, getCachedData, queryString } from '../../lib/api';
 import { formatDate } from '../../lib/format';
 import type { Eod, Sod } from '../../lib/types';
 
 export default function SodEodMonitor() {
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const initialDate = new Date().toISOString().split('T')[0];
+  const initialQuery = queryString({ from: initialDate, to: initialDate, pageSize: 100 });
+  const cachedInitialEod = getCachedData<{ data: Eod[] }>(`/eod/history${initialQuery}`);
+
+  const [date, setDate] = useState(initialDate);
   const [tab, setTab] = useState<'EOD' | 'SOD'>('EOD');
-  const [eodList, setEodList] = useState<Eod[]>([]);
+  const [eodList, setEodList] = useState<Eod[]>(cachedInitialEod?.data ?? []);
   const [sodList, setSodList] = useState<Sod[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!cachedInitialEod);
   const [error, setError] = useState<string | null>(null);
 
   // EOD Review Modal
   const [selectedEod, setSelectedEod] = useState<Eod | null>(null);
   const [reviewNotes, setReviewNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const loadData = async () => {
-    try {
+    const query = queryString({ from: date, to: date, pageSize: 100 });
+    const endpoint = tab === 'EOD' ? `/eod/history${query}` : `/sod/history${query}`;
+    const cached = getCachedData<{ data: any[] }>(endpoint);
+    if (cached) {
+      if (tab === 'EOD') setEodList(cached.data || []);
+      else setSodList(cached.data || []);
+      setLoading(false);
+    } else {
       setLoading(true);
-      // History is a range query; a single day is from == to.
-      const query = queryString({ from: date, to: date, pageSize: 100 });
+    }
+    try {
       if (tab === 'EOD') {
-        const res = await api.get<{ data: Eod[] }>(`/eod/history${query}`);
+        const res = await api.get<{ data: Eod[] }>(endpoint);
         setEodList(res.data || []);
       } else {
-        const res = await api.get<{ data: Sod[] }>(`/sod/history${query}`);
+        const res = await api.get<{ data: Sod[] }>(endpoint);
         setSodList(res.data || []);
       }
     } catch (err: any) {
@@ -50,11 +62,12 @@ export default function SodEodMonitor() {
   };
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [date, tab]);
 
   const handleReviewEod = async (action: 'APPROVE' | 'REQUEST_CHANGES') => {
-    if (!selectedEod) return;
+    if (!selectedEod || submittingRef.current) return;
+    submittingRef.current = true;
     try {
       setSubmitting(true);
       await api.post(`/eod/${selectedEod.id}/review`, {
@@ -63,10 +76,11 @@ export default function SodEodMonitor() {
       });
       setSelectedEod(null);
       setReviewNotes('');
-      loadData();
+      void loadData();
     } catch (err: any) {
       alert(err.message || 'Failed to submit review');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

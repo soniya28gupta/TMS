@@ -129,22 +129,22 @@ type RequestOptions = {
 };
 
 async function request<T>(path: string, options: RequestOptions = {}, retry = true): Promise<T> {
+  const isPublicAuthRoute =
+    path.startsWith('/auth/login') ||
+    path.startsWith('/auth/demo-accounts') ||
+    path.startsWith('/auth/forgot-password') ||
+    path.startsWith('/auth/verify-reset-token') ||
+    path.startsWith('/auth/reset-password') ||
+    path.startsWith('/auth/refresh');
 
-  // Proactively refresh if access token has expired and a refresh token exists
-  if (retry && tokens.refresh && isTokenExpired(tokens.access)) {
+  // Proactively refresh only for protected routes when access token has expired and a refresh token exists
+  if (!isPublicAuthRoute && retry && tokens.refresh && isTokenExpired(tokens.access)) {
     const refreshed = await refreshSession();
     if (!refreshed) {
       tokens.clear();
       throw new ApiError(401, 'UNAUTHORIZED', 'Session expired. Please sign in again.');
     }
   }
-
-  const isPublicAuthRoute =
-    path.startsWith('/auth/login') ||
-    path.startsWith('/auth/demo-accounts') ||
-    path.startsWith('/auth/forgot-password') ||
-    path.startsWith('/auth/verify-reset-token') ||
-    path.startsWith('/auth/reset-password');
 
   // Do not fire protected requests over the network if completely unauthenticated
   if (!isPublicAuthRoute && !tokens.access && !tokens.refresh) {
@@ -155,7 +155,7 @@ async function request<T>(path: string, options: RequestOptions = {}, retry = tr
   const headers: Record<string, string> = {};
   if (!options.formData) headers['content-type'] = 'application/json';
   const access = tokens.access;
-  if (access) headers.authorization = `Bearer ${access}`;
+  if (!isPublicAuthRoute && access) headers.authorization = `Bearer ${access}`;
 
   let res: Response;
   try {
@@ -169,14 +169,19 @@ async function request<T>(path: string, options: RequestOptions = {}, retry = tr
     // The request never reached the server. Say so plainly — quietly returning
     // fake data here is what makes a stopped API look like a working app.
     if ((error as Error)?.name === 'AbortError') throw error;
+    const isLocalHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
     throw new ApiError(
       0,
       'NETWORK',
-      'Cannot reach the server. Check that the API is running on port 4000.',
+      isLocalHost
+        ? 'Cannot reach the server. Check that the API is running on port 4000.'
+        : 'Cannot reach the server. Please check your internet connection and try again.',
     );
   }
 
-  if (res.status === 401) {
+  if (res.status === 401 && !isPublicAuthRoute) {
     if (retry && tokens.refresh && (await refreshSession())) {
       return request<T>(path, options, false);
     }
@@ -216,11 +221,22 @@ async function request<T>(path: string, options: RequestOptions = {}, retry = tr
 
 const apiCache = new Map<string, { data: unknown; timestamp: number }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
+const cacheListeners = new Map<string, Set<(data: unknown) => void>>();
 const trackedStorageKeys = new Set<string>();
 const CACHE_TTL_MS = 60_000; // 60 seconds instant cache
 const REVALIDATE_AFTER_MS = 5_000; // avoid redundant background refetch within 5s
+const LONG_CACHE_TTL_MS = 300_000; // 5 minutes for static reference lookups
+const LONG_REVALIDATE_AFTER_MS = 60_000;
+const LONG_CACHE_PREFIXES = ['/org/', '/employees/options', '/leave/types', '/leave/holidays'];
 const STORAGE_CACHE_PREFIX = 'tms_swr_';
 let storageSynced = false;
+
+function cachePolicyFor(path: string): { ttlMs: number; revalidateMs: number } {
+  const isLong = LONG_CACHE_PREFIXES.some((prefix) => path.startsWith(prefix));
+  return isLong
+    ? { ttlMs: LONG_CACHE_TTL_MS, revalidateMs: LONG_REVALIDATE_AFTER_MS }
+    : { ttlMs: CACHE_TTL_MS, revalidateMs: REVALIDATE_AFTER_MS };
+}
 
 function getCachedEntry(path: string): { data: unknown; timestamp: number } | null {
   const inMem = apiCache.get(path);
@@ -249,6 +265,22 @@ export function primeApiCache(path: string, data: unknown): void {
   setCachedEntry(path, data);
 }
 
+export function subscribeCache<T>(path: string, listener: (data: T) => void): () => void {
+  let set = cacheListeners.get(path);
+  if (!set) {
+    set = new Set();
+    cacheListeners.set(path, set);
+  }
+  const wrapped = listener as (data: unknown) => void;
+  set.add(wrapped);
+  return () => {
+    const existing = cacheListeners.get(path);
+    if (!existing) return;
+    existing.delete(wrapped);
+    if (existing.size === 0) cacheListeners.delete(path);
+  };
+}
+
 function setCachedEntry(path: string, data: unknown) {
   const entry = { data, timestamp: Date.now() };
   apiCache.set(path, entry);
@@ -259,6 +291,80 @@ function setCachedEntry(path: string, data: unknown) {
   } catch {
     /* ignore */
   }
+  const listeners = cacheListeners.get(path);
+  if (listeners) {
+    for (const listener of listeners) {
+      try {
+        listener(data);
+      } catch {
+        /* ignore subscriber errors */
+      }
+    }
+  }
+}
+
+export function invalidateCache(prefixes?: string[]): void {
+  if (!prefixes || prefixes.length === 0) {
+    clearAllCache();
+    return;
+  }
+  const matches = (path: string) => prefixes.some((p) => path.startsWith(p));
+  for (const key of apiCache.keys()) {
+    if (matches(key)) apiCache.delete(key);
+  }
+  for (const key of inFlightGets.keys()) {
+    if (matches(key)) inFlightGets.delete(key);
+  }
+  try {
+    for (const storageKey of trackedStorageKeys) {
+      const cachePath = storageKey.slice(STORAGE_CACHE_PREFIX.length);
+      if (matches(cachePath)) {
+        localStorage.removeItem(storageKey);
+        trackedStorageKeys.delete(storageKey);
+      }
+    }
+    if (!storageSynced) {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k?.startsWith(STORAGE_CACHE_PREFIX)) {
+          const cachePath = k.slice(STORAGE_CACHE_PREFIX.length);
+          if (matches(cachePath)) localStorage.removeItem(k);
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+const MUTATION_INVALIDATION_RULES: Array<[string, string[]]> = [
+  ['/notifications', ['/notifications', '/dashboard/me']],
+  ['/tasks', ['/tasks', '/dashboard', '/sod', '/eod', '/projects']],
+  ['/projects', ['/projects', '/dashboard']],
+  ['/sod', ['/sod', '/eod', '/dashboard']],
+  ['/eod', ['/eod', '/dashboard']],
+  ['/attendance', ['/attendance', '/dashboard', '/sessions']],
+  ['/leave', ['/leave', '/dashboard', '/attendance']],
+  ['/sessions', ['/sessions']],
+  ['/employees', ['/employees', '/dashboard', '/org', '/grants']],
+];
+
+function invalidateCacheForMutation(path: string): void {
+  if (
+    path.startsWith('/auth') ||
+    path.startsWith('/org') ||
+    path.startsWith('/grants') ||
+    path.startsWith('/settings')
+  ) {
+    clearAllCache();
+    return;
+  }
+  const rule = MUTATION_INVALIDATION_RULES.find(([prefix]) => path.startsWith(prefix));
+  if (rule) {
+    invalidateCache(rule[1]);
+    return;
+  }
+  clearAllCache();
 }
 
 function clearAllCache() {
@@ -302,8 +408,9 @@ export const api = {
   get: async <T>(path: string, _signal?: AbortSignal): Promise<T> => {
     const cached = getCachedEntry(path);
     const now = Date.now();
-    if (cached && now - cached.timestamp < CACHE_TTL_MS) {
-      if (now - cached.timestamp > REVALIDATE_AFTER_MS) {
+    const { ttlMs, revalidateMs } = cachePolicyFor(path);
+    if (cached && now - cached.timestamp < ttlMs) {
+      if (now - cached.timestamp > revalidateMs && (tokens.access || tokens.refresh)) {
         // Deduplicated background revalidation
         void fetchAndCache<T>(path).catch(() => {});
       }
@@ -312,19 +419,19 @@ export const api = {
     return fetchAndCache<T>(path);
   },
   post: async <T>(path: string, body?: unknown): Promise<T> => {
-    clearAllCache();
+    invalidateCacheForMutation(path);
     return request<T>(path, { method: 'POST', body });
   },
   patch: async <T>(path: string, body?: unknown): Promise<T> => {
-    clearAllCache();
+    invalidateCacheForMutation(path);
     return request<T>(path, { method: 'PATCH', body });
   },
   delete: async <T>(path: string): Promise<T> => {
-    clearAllCache();
+    invalidateCacheForMutation(path);
     return request<T>(path, { method: 'DELETE' });
   },
   upload: async <T>(path: string, formData: FormData): Promise<T> => {
-    clearAllCache();
+    invalidateCacheForMutation(path);
     return request<T>(path, { method: 'POST', formData });
   },
   clearCache: () => clearAllCache(),

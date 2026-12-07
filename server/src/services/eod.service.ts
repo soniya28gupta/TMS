@@ -39,33 +39,34 @@ async function buildDraftItems(userId: string, date: string, timezone: string): 
   const dayStart = startOfDayUtc(date, timezone);
   const dayEnd = endOfDayUtc(date, timezone);
 
-  const touchedToday = await prisma.task.findMany({
-    where: {
-      assigneeId: userId,
-      OR: [
-        { completedAt: { gte: dayStart, lte: dayEnd } },
-        { submittedAt: { gte: dayStart, lte: dayEnd } },
-        { status: { in: OPEN_TASK_STATUSES } },
-      ],
-    },
-    orderBy: [{ priority: 'desc' }, { dueDate: 'asc' }],
-    select: {
-      id: true,
-      title: true,
-      status: true,
-      progress: true,
-      blockedReason: true,
-      completedAt: true,
-      submittedAt: true,
-    },
-  });
-
-  // Also honour what the employee planned in the morning, even if a task was
-  // reassigned during the day — the day's story should stay complete.
-  const sod = await prisma.sod.findUnique({
-    where: { userId_date: { userId, date } },
-    include: { items: { select: { taskId: true, titleSnapshot: true } } },
-  });
+  const [touchedToday, sod] = await Promise.all([
+    prisma.task.findMany({
+      where: {
+        assigneeId: userId,
+        OR: [
+          { completedAt: { gte: dayStart, lte: dayEnd } },
+          { submittedAt: { gte: dayStart, lte: dayEnd } },
+          { status: { in: OPEN_TASK_STATUSES } },
+        ],
+      },
+      orderBy: [{ priority: 'desc' }, { dueDate: 'asc' }],
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        progress: true,
+        blockedReason: true,
+        completedAt: true,
+        submittedAt: true,
+      },
+    }),
+    // Also honour what the employee planned in the morning, even if a task was
+    // reassigned during the day — the day's story should stay complete.
+    prisma.sod.findUnique({
+      where: { userId_date: { userId, date } },
+      include: { items: { select: { taskId: true, titleSnapshot: true } } },
+    }),
+  ]);
   const plannedIds = new Set(
     (sod?.items ?? []).map((i) => i.taskId).filter((id): id is string => Boolean(id)),
   );
@@ -156,31 +157,50 @@ export async function ensureEodForUser(userId: string, date: string, ctx?: Await
     eod.items.filter((i) => i.taskId).map((i) => [i.taskId as string, i]),
   );
 
+  const updates: Promise<unknown>[] = [];
+  const creations: Prisma.EodItemCreateManyInput[] = [];
+
   for (const item of draft) {
     const existing = existingByTask.get(item.taskId);
     if (existing) {
-      await prisma.eodItem.update({
-        where: { id: existing.id },
-        data: {
-          category: item.category,
-          statusAtEod: item.statusAtEod,
-          progressAtEod: item.progressAtEod,
-          titleSnapshot: item.titleSnapshot,
-          blockerReason: existing.blockerReason ?? item.blockerReason,
-        },
-      });
+      const nextBlocker = existing.blockerReason ?? item.blockerReason;
+      const changed =
+        existing.category !== item.category ||
+        existing.statusAtEod !== item.statusAtEod ||
+        existing.progressAtEod !== item.progressAtEod ||
+        existing.titleSnapshot !== item.titleSnapshot ||
+        existing.blockerReason !== nextBlocker;
+
+      if (changed) {
+        updates.push(
+          prisma.eodItem.update({
+            where: { id: existing.id },
+            data: {
+              category: item.category,
+              statusAtEod: item.statusAtEod,
+              progressAtEod: item.progressAtEod,
+              titleSnapshot: item.titleSnapshot,
+              blockerReason: nextBlocker,
+            },
+          }),
+        );
+      }
       existingByTask.delete(item.taskId);
     } else {
-      await prisma.eodItem.create({ data: { eodId: eod.id, ...item } });
+      creations.push({ eodId: eod.id, ...item });
     }
   }
 
   // Rows whose task is no longer part of today drop out (ADDITIONAL rows the
   // employee typed have no taskId and are never in this map).
   const orphaned = [...existingByTask.values()];
-  if (orphaned.length) {
-    await prisma.eodItem.deleteMany({ where: { id: { in: orphaned.map((o) => o.id) } } });
-  }
+
+  const ops: Promise<unknown>[] = [...updates];
+  if (creations.length) ops.push(prisma.eodItem.createMany({ data: creations }));
+  if (orphaned.length) ops.push(prisma.eodItem.deleteMany({ where: { id: { in: orphaned.map((o) => o.id) } } }));
+
+  if (!ops.length) return eod;
+  await Promise.all(ops);
 
   return prisma.eod.findUnique({ where: { id: eod.id }, include: EOD_INCLUDE });
 }

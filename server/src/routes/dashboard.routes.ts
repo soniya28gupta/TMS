@@ -19,6 +19,20 @@ dashboardRouter.use(authenticate);
 const DASHBOARD_CACHE_TTL_MS = 5000;
 const DASHBOARD_CACHE_MAX_ENTRIES = 200;
 const dashboardCache = new Map<string, { expiresAt: number; payload: unknown }>();
+const inFlightDashboard = new Map<string, Promise<unknown>>();
+
+export function invalidateDashboardCache(userId?: string): void {
+  if (!userId) {
+    dashboardCache.clear();
+    return;
+  }
+  const mePrefix = `me:${userId}:`;
+  for (const key of dashboardCache.keys()) {
+    if (key.startsWith(mePrefix) || key.startsWith('admin:')) {
+      dashboardCache.delete(key);
+    }
+  }
+}
 
 // Short-lived settings cache (15s TTL) to avoid redundant DB round-trips per request
 let cachedSettings: { expiresAt: number; value: Awaited<ReturnType<typeof getSettings>> } | null = null;
@@ -69,162 +83,164 @@ dashboardRouter.get(
       return;
     }
 
-    const [
-      sod,
-      eod,
-      attendance,
-      balances,
-      taskGroups,
-      overdueCount,
-      dueToday,
-      unread,
-      recentTasks,
-      assignedDutiesRaw,
-      assignedProjectsRaw,
-    ] = await Promise.all([
-      getOrCreateTodaySod(user.id),
-      getOrCreateTodayEod(user.id),
-      todayAttendance(user.id),
-      balanceSummary(user.id, year),
-      prisma.task.groupBy({
-        by: ['status'],
-        where: { assigneeId: user.id },
-        _count: { _all: true },
-      }),
-      prisma.task.count({
-        where: { assigneeId: user.id, isOverdue: true, status: { notIn: CLOSED_TASK_STATUSES } },
-      }),
-      prisma.task.count({
-        where: {
-          assigneeId: user.id,
-          status: { notIn: CLOSED_TASK_STATUSES },
-          dueDate: {
-            gte: new Date(`${today}T00:00:00.000Z`),
-            lte: new Date(`${today}T23:59:59.999Z`),
+    let pending = inFlightDashboard.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const dayStart = new Date(`${today}T00:00:00.000Z`);
+        const dayEnd = new Date(`${today}T23:59:59.999Z`);
+
+        const [
+          sod,
+          eod,
+          attendance,
+          balances,
+          allUserTasks,
+          unread,
+          assignedDutiesRaw,
+          assignedProjectsRaw,
+        ] = await Promise.all([
+          getOrCreateTodaySod(user.id),
+          getOrCreateTodayEod(user.id),
+          todayAttendance(user.id),
+          balanceSummary(user.id, year),
+          prisma.task.findMany({
+            where: { assigneeId: user.id },
+            orderBy: [{ isOverdue: 'desc' }, { dueDate: 'asc' }],
+            select: {
+              id: true,
+              code: true,
+              title: true,
+              status: true,
+              priority: true,
+              progress: true,
+              dueDate: true,
+              isOverdue: true,
+            },
+          }),
+          prisma.notification.count({ where: { userId: user.id, isRead: false } }),
+          prisma.sodItem.findMany({
+            where: {
+              sod: { userId: user.id },
+              source: 'ASSIGNED',
+            },
+            orderBy: [{ sortOrder: 'asc' }],
+            take: 10,
+            select: {
+              id: true,
+              titleSnapshot: true,
+              prioritySnapshot: true,
+              statusSnapshot: true,
+              progressSnapshot: true,
+              status: true,
+              plannedHours: true,
+              instructions: true,
+              dueTime: true,
+              assignedById: true,
+              assignedBy: { select: { firstName: true, lastName: true } },
+              sod: { select: { date: true } },
+            },
+          }),
+          prisma.project.findMany({
+            where: {
+              OR: [
+                { members: { some: { userId: user.id } } },
+                { managerId: user.id },
+              ],
+              status: { notIn: ['CANCELLED'] },
+            },
+            select: {
+              id: true,
+              name: true,
+              code: true,
+              status: true,
+              dueDate: true,
+              description: true,
+              manager: { select: { id: true, firstName: true, lastName: true } },
+              department: { select: { id: true, name: true } },
+            },
+            orderBy: [{ updatedAt: 'desc' }],
+            take: 6,
+          }),
+        ]);
+
+        const byStatus: Record<string, number> = {};
+        let overdueCount = 0;
+        let dueToday = 0;
+        const recentTasks: typeof allUserTasks = [];
+        for (const t of allUserTasks) {
+          byStatus[t.status] = (byStatus[t.status] ?? 0) + 1;
+          if (!CLOSED_TASK_STATUSES.includes(t.status as (typeof CLOSED_TASK_STATUSES)[number])) {
+            if (recentTasks.length < 6) recentTasks.push(t);
+            if (t.isOverdue) overdueCount += 1;
+            if (t.dueDate && t.dueDate >= dayStart && t.dueDate <= dayEnd) dueToday += 1;
+          }
+        }
+        const sum = (keys: string[]) => keys.reduce((total, key) => total + (byStatus[key] ?? 0), 0);
+
+        const payload = {
+          date: today,
+          sod: { status: sod?.status ?? 'PENDING', items: sod?.items?.length ?? 0, submittedAt: sod?.submittedAt ?? null },
+          eod: { status: eod?.status ?? 'PENDING', items: eod?.items?.length ?? 0, submittedAt: eod?.submittedAt ?? null },
+          attendance: {
+            status: attendance?.status ?? 'NOT_MARKED',
+            checkInAt: attendance?.checkInAt ?? null,
+            checkOutAt: attendance?.checkOutAt ?? null,
+            workedHours:
+              (attendance?.workedMinutes ?? 0) > 0
+                ? minutesToHours(attendance!.workedMinutes)
+                : attendance?.checkInAt && attendance?.checkOutAt
+                  ? Math.max(0.01, Math.round(((attendance.checkOutAt.getTime() - attendance.checkInAt.getTime()) / 3600000) * 100) / 100)
+                  : 0,
+            canCheckIn: !attendance?.checkInAt,
+            canCheckOut: !!attendance?.checkInAt && !attendance?.checkOutAt,
           },
-        },
-      }),
-      prisma.notification.count({ where: { userId: user.id, isRead: false } }),
-      prisma.task.findMany({
-        where: { assigneeId: user.id, status: { notIn: CLOSED_TASK_STATUSES } },
-        orderBy: [{ isOverdue: 'desc' }, { dueDate: 'asc' }],
-        take: 6,
-        select: {
-          id: true,
-          code: true,
-          title: true,
-          status: true,
-          priority: true,
-          progress: true,
-          dueDate: true,
-          isOverdue: true,
-        },
-      }),
-      prisma.sodItem.findMany({
-        where: {
-          sod: { userId: user.id },
-          source: 'ASSIGNED',
-        },
-        orderBy: [{ sortOrder: 'asc' }],
-        take: 10,
-        select: {
-          id: true,
-          titleSnapshot: true,
-          prioritySnapshot: true,
-          statusSnapshot: true,
-          progressSnapshot: true,
-          status: true,
-          plannedHours: true,
-          instructions: true,
-          dueTime: true,
-          assignedById: true,
-          assignedBy: { select: { firstName: true, lastName: true } },
-          sod: { select: { date: true } },
-        },
-      }),
-      prisma.project.findMany({
-        where: {
-          OR: [
-            { members: { some: { userId: user.id } } },
-            { managerId: user.id },
-          ],
-          status: { notIn: ['CANCELLED'] },
-        },
-        select: {
-          id: true,
-          name: true,
-          code: true,
-          status: true,
-          dueDate: true,
-          description: true,
-          manager: { select: { id: true, firstName: true, lastName: true } },
-          department: { select: { id: true, name: true } },
-        },
-        orderBy: [{ updatedAt: 'desc' }],
-        take: 6,
-      }),
-    ]);
+          tasks: {
+            total: allUserTasks.length,
+            open: sum(['CREATED', 'ASSIGNED', 'ACCEPTED', 'IN_PROGRESS', 'CHANGES_REQUIRED']),
+            inProgress: byStatus.IN_PROGRESS ?? 0,
+            inReview: byStatus.SUBMITTED_FOR_REVIEW ?? 0,
+            changesRequired: byStatus.CHANGES_REQUIRED ?? 0,
+            completed: byStatus.COMPLETED ?? 0,
+            blocked: byStatus.BLOCKED ?? 0,
+            overdue: overdueCount,
+            dueToday,
+          },
+          leaveBalances: balances,
+          unreadNotifications: unread,
+          upcomingTasks: recentTasks,
+          assignedDuties: assignedDutiesRaw.map((d) => ({
+            id: d.id,
+            titleSnapshot: d.titleSnapshot,
+            prioritySnapshot: d.prioritySnapshot,
+            status: d.status ?? d.statusSnapshot ?? 'PENDING',
+            plannedHours: d.plannedHours,
+            instructions: d.instructions,
+            dueTime: d.dueTime,
+            assignedById: d.assignedById,
+            assignedByName: d.assignedBy ? `${d.assignedBy.firstName} ${d.assignedBy.lastName}` : null,
+            date: d.sod?.date,
+          })),
+          assignedProjects: assignedProjectsRaw.map((p) => ({
+            id: p.id,
+            name: p.name,
+            code: p.code,
+            status: p.status,
+            dueDate: p.dueDate ? p.dueDate.toISOString().split('T')[0] : null,
+            description: p.description,
+            leadName: p.manager ? `${p.manager.firstName} ${p.manager.lastName}` : null,
+            departmentName: p.department?.name ?? null,
+          })),
+        };
 
-    const byStatus = Object.fromEntries(taskGroups.map((g) => [g.status, g._count._all]));
-    const sum = (keys: string[]) => keys.reduce((total, key) => total + (byStatus[key] ?? 0), 0);
+        setCachedDashboard(cacheKey, payload);
+        return payload;
+      })().finally(() => {
+        inFlightDashboard.delete(cacheKey);
+      });
+      inFlightDashboard.set(cacheKey, pending);
+    }
 
-    const payload = {
-      date: today,
-      sod: { status: sod?.status ?? 'PENDING', items: sod?.items?.length ?? 0, submittedAt: sod?.submittedAt ?? null },
-      eod: { status: eod?.status ?? 'PENDING', items: eod?.items?.length ?? 0, submittedAt: eod?.submittedAt ?? null },
-      attendance: {
-        status: attendance?.status ?? 'NOT_MARKED',
-        checkInAt: attendance?.checkInAt ?? null,
-        checkOutAt: attendance?.checkOutAt ?? null,
-        workedHours:
-          (attendance?.workedMinutes ?? 0) > 0
-            ? minutesToHours(attendance!.workedMinutes)
-            : attendance?.checkInAt && attendance?.checkOutAt
-              ? Math.max(0.01, Math.round(((attendance.checkOutAt.getTime() - attendance.checkInAt.getTime()) / 3600000) * 100) / 100)
-              : 0,
-        canCheckIn: !attendance?.checkInAt,
-        canCheckOut: !!attendance?.checkInAt && !attendance?.checkOutAt,
-      },
-      tasks: {
-        total: Object.values(byStatus).reduce((a, b) => a + b, 0),
-        open: sum(['CREATED', 'ASSIGNED', 'ACCEPTED', 'IN_PROGRESS', 'CHANGES_REQUIRED']),
-        inProgress: byStatus.IN_PROGRESS ?? 0,
-        inReview: byStatus.SUBMITTED_FOR_REVIEW ?? 0,
-        changesRequired: byStatus.CHANGES_REQUIRED ?? 0,
-        completed: byStatus.COMPLETED ?? 0,
-        blocked: byStatus.BLOCKED ?? 0,
-        overdue: overdueCount,
-        dueToday,
-      },
-      leaveBalances: balances,
-      unreadNotifications: unread,
-      upcomingTasks: recentTasks,
-      assignedDuties: assignedDutiesRaw.map((d) => ({
-        id: d.id,
-        titleSnapshot: d.titleSnapshot,
-        prioritySnapshot: d.prioritySnapshot,
-        status: d.status ?? d.statusSnapshot ?? 'PENDING',
-        plannedHours: d.plannedHours,
-        instructions: d.instructions,
-        dueTime: d.dueTime,
-        assignedById: d.assignedById,
-        assignedByName: d.assignedBy ? `${d.assignedBy.firstName} ${d.assignedBy.lastName}` : null,
-        date: d.sod?.date,
-      })),
-      assignedProjects: assignedProjectsRaw.map((p) => ({
-        id: p.id,
-        name: p.name,
-        code: p.code,
-        status: p.status,
-        dueDate: p.dueDate ? p.dueDate.toISOString().split('T')[0] : null,
-        description: p.description,
-        leadName: p.manager ? `${p.manager.firstName} ${p.manager.lastName}` : null,
-        departmentName: p.department?.name ?? null,
-      })),
-    };
-
-    setCachedDashboard(cacheKey, payload);
-    res.json(payload);
+    res.json(await pending);
   }),
 );
 
@@ -264,10 +280,23 @@ dashboardRouter.get(
       ...(q.employeeId ? { id: q.employeeId } : {}),
     };
 
-    const [people, newEmployees, departmentsData] = await Promise.all([
-      prisma.user.findMany({ where: peopleWhere, select: { id: true } }),
-      prisma.user.count({
-        where: { ...peopleWhere, dateOfJoining: { gte: new Date(`${addDays(q.date, -30)}T00:00:00.000Z`) } },
+    const [rosterUsers, departmentsData] = await Promise.all([
+      prisma.user.findMany({
+        where: peopleWhere,
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          employeeCode: true,
+          workMode: true,
+          dateOfJoining: true,
+          department: { select: { id: true, name: true } },
+          position: { select: { title: true, band: true, level: true } },
+          role: { select: { name: true, key: true } },
+          manager: { select: { id: true, firstName: true, lastName: true, designation: true } },
+        },
+        orderBy: [{ hierarchyDepth: 'asc' }, { firstName: 'asc' }],
       }),
       prisma.department.findMany({
         where: { isActive: true },
@@ -282,35 +311,26 @@ dashboardRouter.get(
       }),
     ]);
 
-    const userIds = people.map((p) => p.id);
+    const recentJoinCutoff = new Date(`${addDays(q.date, -30)}T00:00:00.000Z`);
+    const userIds = rosterUsers.map((p) => p.id);
+    const totalEmployees = rosterUsers.length;
+    const newEmployees = rosterUsers.filter((p) => p.dateOfJoining && p.dateOfJoining >= recentJoinCutoff).length;
     const hasUsers = userIds.length > 0;
     const scopedUser = { userId: { in: userIds } };
     const trendDays = Array.from({ length: 7 }, (_, i) => addDays(q.date, i - 6));
 
     const [
-      attendanceGroups,
       taskGroups,
       overdue,
-      sodGroups,
-      eodGroups,
       leaveToday,
       pendingLeave,
-      reviewQueue,
       eodTrendGroups,
       completedTasksList,
-      rosterUsers,
       todayAttendanceList,
       todaySodsList,
       todayEodsList,
       activeTasksPerUser,
     ] = await Promise.all([
-      hasUsers
-        ? prisma.attendance.groupBy({
-          by: ['status'],
-          where: { ...scopedUser, date: q.date },
-          _count: { _all: true },
-        })
-        : Promise.resolve([]),
       hasUsers
         ? prisma.task.groupBy({
           by: ['status'],
@@ -324,20 +344,6 @@ dashboardRouter.get(
         })
         : Promise.resolve(0),
       hasUsers
-        ? prisma.sod.groupBy({
-          by: ['status'],
-          where: { ...scopedUser, date: q.date },
-          _count: { _all: true },
-        })
-        : Promise.resolve([]),
-      hasUsers
-        ? prisma.eod.groupBy({
-          by: ['status'],
-          where: { ...scopedUser, date: q.date },
-          _count: { _all: true },
-        })
-        : Promise.resolve([]),
-      hasUsers
         ? prisma.leaveRequest.count({
           where: {
             userId: { in: userIds },
@@ -349,11 +355,6 @@ dashboardRouter.get(
         : Promise.resolve(0),
       hasUsers
         ? prisma.leaveRequest.count({ where: { userId: { in: userIds }, status: 'PENDING' } })
-        : Promise.resolve(0),
-      hasUsers
-        ? prisma.task.count({
-          where: { assigneeId: { in: userIds }, status: 'SUBMITTED_FOR_REVIEW' },
-        })
         : Promise.resolve(0),
       hasUsers
         ? prisma.eod.groupBy({
@@ -372,24 +373,6 @@ dashboardRouter.get(
             },
           },
           select: { completedAt: true },
-        })
-        : Promise.resolve([]),
-      hasUsers
-        ? prisma.user.findMany({
-          where: peopleWhere,
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            employeeCode: true,
-            workMode: true,
-            department: { select: { id: true, name: true } },
-            position: { select: { title: true, band: true, level: true } },
-            role: { select: { name: true, key: true } },
-            manager: { select: { id: true, firstName: true, lastName: true, designation: true } },
-          },
-          orderBy: [{ hierarchyDepth: 'asc' }, { firstName: 'asc' }],
         })
         : Promise.resolve([]),
       hasUsers
@@ -419,11 +402,14 @@ dashboardRouter.get(
         : Promise.resolve([]),
     ]);
 
-    const totalEmployees = people.length;
-    const att = Object.fromEntries(attendanceGroups.map((g) => [g.status, g._count._all]));
+    const att: Record<string, number> = {};
+    for (const a of todayAttendanceList) att[a.status] = (att[a.status] ?? 0) + 1;
+    const sod: Record<string, number> = {};
+    for (const s of todaySodsList) sod[s.status] = (sod[s.status] ?? 0) + 1;
+    const eod: Record<string, number> = {};
+    for (const e of todayEodsList) eod[e.status] = (eod[e.status] ?? 0) + 1;
     const tasks = Object.fromEntries(taskGroups.map((g) => [g.status, g._count._all]));
-    const sod = Object.fromEntries(sodGroups.map((g) => [g.status, g._count._all]));
-    const eod = Object.fromEntries(eodGroups.map((g) => [g.status, g._count._all]));
+    const reviewQueue = tasks.SUBMITTED_FOR_REVIEW ?? 0;
     const sum = (src: Record<string, number>, keys: string[]) =>
       keys.reduce((total, key) => total + (src[key] ?? 0), 0);
 
@@ -510,7 +496,7 @@ dashboardRouter.get(
         wfh: att.WFH ?? 0,
         halfDay: att.HALF_DAY ?? 0,
         onLeave: att.ON_LEAVE ?? 0,
-        notMarked: Math.max(0, totalEmployees - attendanceGroups.reduce((a, g) => a + g._count._all, 0)),
+        notMarked: Math.max(0, totalEmployees - todayAttendanceList.length),
       },
       tasks: {
         total: Object.values(tasks).reduce((a, b) => a + b, 0),

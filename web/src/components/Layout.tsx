@@ -9,6 +9,41 @@ import { Avatar, Badge, Button, cx, EmptyState, ErrorNote, Field, InfoNote, Inpu
 
 type NavItem = { to: string; label: string; icon: IconName; show: boolean; end?: boolean };
 
+const prefetchedRoutes = new Set<string>();
+const ROUTE_PREFETCH: Record<string, () => Promise<unknown>> = {
+  '/': () => import('../pages/employee/Dashboard'),
+  '/tasks': () => import('../pages/employee/MyTasks'),
+  '/projects': () => import('../pages/shared/Projects'),
+  '/sod': () => import('../pages/employee/Sod'),
+  '/eod': () => import('../pages/employee/Eod'),
+  '/attendance': () => import('../pages/employee/Attendance'),
+  '/leave': () => import('../pages/employee/Leave'),
+  '/profile': () => import('../pages/employee/Profile'),
+  '/admin': () => import('../pages/admin/Dashboard'),
+  '/admin/employees': () => import('../pages/admin/Employees'),
+  '/admin/hierarchy': () => import('../pages/admin/OrgHierarchy'),
+  '/admin/access-grants': () => import('../pages/admin/AccessGrants'),
+  '/admin/tasks': () => import('../pages/admin/Tasks'),
+  '/admin/review': () => import('../pages/admin/ReviewQueue'),
+  '/admin/assign-sod': () => import('../pages/admin/AssignSod'),
+  '/admin/sod-eod': () => import('../pages/admin/SodEodMonitor'),
+  '/admin/activity': () => import('../pages/admin/Activity'),
+  '/admin/attendance': () => import('../pages/admin/Attendance'),
+  '/admin/leave': () => import('../pages/admin/Leave'),
+  '/admin/reports': () => import('../pages/admin/Reports'),
+  '/admin/settings': () => import('../pages/admin/Settings'),
+};
+
+function prefetchRoute(to: string): void {
+  if (prefetchedRoutes.has(to)) return;
+  const loader = ROUTE_PREFETCH[to];
+  if (!loader) return;
+  prefetchedRoutes.add(to);
+  void loader().catch(() => {
+    prefetchedRoutes.delete(to);
+  });
+}
+
 export function Layout() {
   const { user, logout, can, canAny, isAdminPortal, refreshUser } = useAuth();
   const navigate = useNavigate();
@@ -99,89 +134,105 @@ export function Layout() {
     setNotificationsOpen(false);
   }, [location.pathname]);
 
-  const myWork: NavItem[] = [
-    { to: '/', label: 'Dashboard', icon: 'dashboard', show: true, end: true },
-    { to: '/tasks', label: 'My tasks', icon: 'tasks', show: true },
-    { to: '/projects', label: 'Projects', icon: 'clipboard', show: true },
-    { to: '/sod', label: 'SOD', icon: 'sunrise', show: can('sod.submit') },
-    { to: '/eod', label: 'EOD', icon: 'sunset', show: can('eod.submit') },
-    { to: '/attendance', label: 'Attendance', icon: 'clock', show: can('attendance.mark') },
-    { to: '/leave', label: 'Leave', icon: 'calendar', show: can('leave.apply') },
-    { to: '/profile', label: 'Profile', icon: 'user', show: true },
-  ];
+  const myWork: NavItem[] = useMemo(
+    () => [
+      { to: '/', label: 'Dashboard', icon: 'dashboard', show: true, end: true },
+      { to: '/tasks', label: 'My tasks', icon: 'tasks', show: true },
+      { to: '/projects', label: 'Projects', icon: 'clipboard', show: true },
+      { to: '/sod', label: 'SOD', icon: 'sunrise', show: can('sod.submit') },
+      { to: '/eod', label: 'EOD', icon: 'sunset', show: can('eod.submit') },
+      { to: '/attendance', label: 'Attendance', icon: 'clock', show: can('attendance.mark') },
+      { to: '/leave', label: 'Leave', icon: 'calendar', show: can('leave.apply') },
+      { to: '/profile', label: 'Profile', icon: 'user', show: true },
+    ],
+    [can],
+  );
 
-  const manage: NavItem[] = [
-    { to: '/admin', label: 'Overview', icon: 'dashboard', show: isAdminPortal, end: true },
-    {
-      to: '/admin/employees',
-      label: 'Employees',
-      icon: 'users',
-      show: canAny('employee.read.team', 'employee.read.reports', 'employee.read.department', 'employee.read.all'),
-    },
-    {
-      to: '/admin/hierarchy',
-      label: 'Org Hierarchy',
-      icon: 'users',
-      show: isAdminPortal,
-    },
-    {
-      to: '/admin/access-grants',
-      label: 'Access Grants',
-      icon: 'settings',
-      show: isAdminPortal,
-    },
-    {
-      to: '/admin/tasks',
-      label: 'All tasks',
-      icon: 'clipboard',
-      show: canAny('task.read.team', 'task.read.department', 'task.read.all'),
-    },
-    { to: '/admin/review', label: 'Review queue', icon: 'check', show: can('task.review') },
-    {
-      to: '/admin/assign-sod',
-      label: 'Assign duties',
-      icon: 'sunrise',
-      show: can('sod.assign'),
-    },
-    {
-      to: '/admin/sod-eod',
-      label: 'SOD / EOD',
-      icon: 'history',
-      show: canAny('sod.read.team', 'sod.read.reports', 'sod.read.department', 'sod.read.all'),
-    },
-    {
-      to: '/admin/activity',
-      label: 'Activity monitoring',
-      icon: 'shield',
-      show: canAny('session.read.team', 'session.read.reports', 'session.read.department', 'session.read.all'),
-    },
-    {
-      to: '/admin/attendance',
-      label: 'Attendance',
-      icon: 'clock',
-      show: canAny('attendance.read.team', 'attendance.read.department', 'attendance.read.all'),
-    },
-    {
-      to: '/admin/leave',
-      label: 'Leave',
-      icon: 'calendar',
-      show: canAny('leave.approve', 'leave.read.all', 'leave.read.department'),
-    },
-    {
-      to: '/admin/reports',
-      label: 'Reports',
-      icon: 'chart',
-      show: canAny('report.read.team', 'report.read.department', 'report.read.all'),
-    },
-    {
-      to: '/admin/settings',
-      label: 'Settings',
-      icon: 'settings',
-      show: canAny('settings.read', 'role.manage', 'org.manage', 'holiday.manage', 'task.recurring.manage'),
-    },
-  ];
+  const manage: NavItem[] = useMemo(
+    () => [
+      { to: '/admin', label: 'Overview', icon: 'dashboard', show: isAdminPortal, end: true },
+      {
+        to: '/admin/employees',
+        label: 'Employees',
+        icon: 'users',
+        show: canAny('employee.read.team', 'employee.read.reports', 'employee.read.department', 'employee.read.all'),
+      },
+      {
+        to: '/admin/hierarchy',
+        label: 'Org Hierarchy',
+        icon: 'users',
+        show: isAdminPortal,
+      },
+      {
+        to: '/admin/access-grants',
+        label: 'Access Grants',
+        icon: 'settings',
+        show: isAdminPortal,
+      },
+      {
+        to: '/admin/tasks',
+        label: 'All tasks',
+        icon: 'clipboard',
+        show: canAny('task.read.team', 'task.read.department', 'task.read.all'),
+      },
+      { to: '/admin/review', label: 'Review queue', icon: 'check', show: can('task.review') },
+      {
+        to: '/admin/assign-sod',
+        label: 'Assign duties',
+        icon: 'sunrise',
+        show: can('sod.assign'),
+      },
+      {
+        to: '/admin/sod-eod',
+        label: 'SOD / EOD',
+        icon: 'history',
+        show: canAny('sod.read.team', 'sod.read.reports', 'sod.read.department', 'sod.read.all'),
+      },
+      {
+        to: '/admin/activity',
+        label: 'Activity monitoring',
+        icon: 'shield',
+        show: canAny('session.read.team', 'session.read.reports', 'session.read.department', 'session.read.all'),
+      },
+      {
+        to: '/admin/attendance',
+        label: 'Attendance',
+        icon: 'clock',
+        show: canAny('attendance.read.team', 'attendance.read.department', 'attendance.read.all'),
+      },
+      {
+        to: '/admin/leave',
+        label: 'Leave',
+        icon: 'calendar',
+        show: canAny('leave.approve', 'leave.read.all', 'leave.read.department'),
+      },
+      {
+        to: '/admin/reports',
+        label: 'Reports',
+        icon: 'chart',
+        show: canAny('report.read.team', 'report.read.department', 'report.read.all'),
+      },
+      {
+        to: '/admin/settings',
+        label: 'Settings',
+        icon: 'settings',
+        show: canAny('settings.read', 'role.manage', 'org.manage', 'holiday.manage', 'task.recurring.manage'),
+      },
+    ],
+    [isAdminPortal, canAny, can],
+  );
 
   const showManage = useMemo(() => manage.some((item) => item.show), [manage]);
+  const headerDate = useMemo(
+    () =>
+      new Intl.DateTimeFormat('en-GB', {
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      }).format(new Date()),
+    [],
+  );
 
   const markRead = async (notification: Notification) => {
     if (!notification.isRead) {
@@ -282,12 +333,7 @@ export function Layout() {
           </div>
 
           <div className="hidden text-sm text-slate-500 sm:block">
-            {new Intl.DateTimeFormat('en-GB', {
-              weekday: 'long',
-              day: 'numeric',
-              month: 'long',
-              year: 'numeric',
-            }).format(new Date())}
+            {headerDate}
           </div>
 
           <div className="relative ml-auto flex items-center gap-2">
@@ -474,6 +520,8 @@ function NavGroup({ title, items, collapsed }: { title: string; items: NavItem[]
                 to={item.to}
                 end={item.end}
                 title={collapsed ? item.label : undefined}
+                onMouseEnter={() => prefetchRoute(item.to)}
+                onTouchStart={() => prefetchRoute(item.to)}
                 className={({ isActive }) =>
                   cx(
                     'flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition',

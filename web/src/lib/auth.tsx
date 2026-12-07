@@ -34,9 +34,10 @@ const CACHED_USER_KEY = 'tms.cachedUser';
 const CACHED_PERMS_KEY = 'tms.cachedPermissions';
 
 function getInitialUser(): User | null {
-  if (!tokens.access && !tokens.refresh) return null;
-  if (isTokenExpired(tokens.access) && !tokens.refresh) {
-    tokens.clear();
+  if (!tokens.access || isTokenExpired(tokens.access)) {
+    if (!tokens.refresh) {
+      tokens.clear();
+    }
     return null;
   }
   try {
@@ -48,8 +49,7 @@ function getInitialUser(): User | null {
 }
 
 function getInitialPermissions(): Set<string> {
-  if (!tokens.access && !tokens.refresh) return new Set();
-  if (isTokenExpired(tokens.access) && !tokens.refresh) {
+  if (!tokens.access || isTokenExpired(tokens.access)) {
     return new Set();
   }
   try {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PageHeader } from '../../components/Layout';
 import {
@@ -16,7 +16,7 @@ import {
   Spinner,
   Table,
 } from '../../components/ui';
-import { api, queryString } from '../../lib/api';
+import { api, getCachedData, queryString } from '../../lib/api';
 import { formatDate, titleCase } from '../../lib/format';
 import type { Paginated, Role, User, HireableResponse, Position } from '../../lib/types';
 
@@ -29,26 +29,33 @@ const BAND_LABELS: Record<string, string> = {
 };
 
 export default function Employees() {
-  const [employees, setEmployees] = useState<User[]>([]);
-  const [meta, setMeta] = useState({ page: 1, pageSize: 15, total: 0, totalPages: 1 });
-  const [loading, setLoading] = useState(true);
+  const initialQuery = queryString({ status: 'ACTIVE', page: 1, pageSize: 15 });
+  const cachedEmployees = getCachedData<Paginated<User>>(`/employees${initialQuery}`);
+  const cachedRoles = getCachedData<{ data: Role[] }>('/org/roles');
+  const cachedDepts = getCachedData<{ data: { id: string; name: string }[] }>('/org/departments');
+
+  const [employees, setEmployees] = useState<User[]>(cachedEmployees?.data ?? []);
+  const [meta, setMeta] = useState(cachedEmployees?.meta ?? { page: 1, pageSize: 15, total: 0, totalPages: 1 });
+  const [loading, setLoading] = useState(!cachedEmployees);
   const [error, setError] = useState<string | null>(null);
 
   // Filters
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [departmentId, setDepartmentId] = useState('');
   const [roleId, setRoleId] = useState('');
   const [status, setStatus] = useState('ACTIVE');
   const [page, setPage] = useState(1);
 
   // Dropdown lists
-  const [roles, setRoles] = useState<Role[]>([]);
-  const [departments, setDepartments] = useState<{ id: string; name: string }[]>([]);
+  const [roles, setRoles] = useState<Role[]>(cachedRoles?.data ?? []);
+  const [departments, setDepartments] = useState<{ id: string; name: string }[]>(cachedDepts?.data ?? []);
 
   // Create Modal
   const [createOpen, setCreateOpen] = useState(false);
   const [hireable, setHireable] = useState<HireableResponse | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [createdSuccess, setCreatedSuccess] = useState<{
     email: string;
@@ -63,7 +70,7 @@ export default function Employees() {
     email: '',
     phone: '',
     password: '',
-    roleId: '',
+    roleId: cachedRoles?.data?.[0]?.id ?? '',
     positionId: '',
     managerId: '',
     departmentId: '',
@@ -72,10 +79,24 @@ export default function Employees() {
     workMode: 'ONSITE',
   });
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const loadData = async () => {
-    try {
+    const query = queryString({ search: debouncedSearch, departmentId, roleId, status, page, pageSize: 15 });
+    const cached = getCachedData<Paginated<User>>(`/employees${query}`);
+    if (cached) {
+      setEmployees(cached.data);
+      setMeta(cached.meta);
+      setLoading(false);
+    } else {
       setLoading(true);
-      const query = queryString({ search, departmentId, roleId, status, page, pageSize: 15 });
+    }
+    try {
       const res = await api.get<Paginated<User>>(`/employees${query}`);
       setEmployees(res.data);
       setMeta(res.meta);
@@ -87,8 +108,8 @@ export default function Employees() {
   };
 
   useEffect(() => {
-    loadData();
-  }, [search, departmentId, roleId, status, page]);
+    void loadData();
+  }, [debouncedSearch, departmentId, roleId, status, page]);
 
   useEffect(() => {
     async function loadOptions() {
@@ -106,7 +127,7 @@ export default function Employees() {
         // ignore setup load failures
       }
     }
-    loadOptions();
+    void loadOptions();
   }, []);
 
   // Loaded when the modal opens rather than on mount: the answer depends on
@@ -132,6 +153,8 @@ export default function Employees() {
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     try {
       setSubmitting(true);
       setFormError(null);
@@ -167,10 +190,11 @@ export default function Employees() {
         employmentType: 'FULL_TIME',
         workMode: 'ONSITE',
       });
-      loadData();
+      void loadData();
     } catch (err: any) {
       setFormError(err.message || 'Failed to create employee');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

@@ -21,13 +21,14 @@ import {
   assertTransition,
   getTaskForUser,
   logActivity,
-  nextTaskCode,
+  nextTaskCodes,
   notifyAssignment,
   refreshOverdue,
   statusSideEffects,
   taskScopeFilter,
   toTaskDto,
 } from '../services/task.service';
+import { invalidateDashboardCache } from './dashboard.routes';
 import { notify, notifyMany, supervisorsOf } from '../services/notification.service';
 import { auditFromRequest } from '../services/audit.service';
 import { persistUpload, uploadTo, deleteStoredFile } from '../services/storage.service';
@@ -258,53 +259,63 @@ tasksRouter.post(
       if (outside.length) throw forbidden('Some selected employees are outside your access scope');
     }
 
-    const settings = await getSettings();
-    const created = [];
-
-    for (const assigneeId of assignees) {
-      const assignee = await prisma.user.findUnique({
-        where: { id: assigneeId },
+    const [settings, assigneeRows] = await Promise.all([
+      getSettings(),
+      prisma.user.findMany({
+        where: { id: { in: assignees } },
         select: { id: true, departmentId: true },
-      });
-      if (!assignee) continue;
+      }),
+    ]);
 
-      const task = await prisma.task.create({
-        data: {
-          code: await nextTaskCode(),
-          title: payload.title,
-          description: payload.description ?? null,
-          priority: payload.priority,
-          status: settings.autoAcceptTasks ? 'ACCEPTED' : 'ASSIGNED',
-          acceptedAt: settings.autoAcceptTasks ? new Date() : null,
-          assigneeId,
-          createdById: user.id,
-          departmentId: payload.departmentId ?? assignee.departmentId,
-          teamId: payload.teamId ?? payload.assignToTeamId ?? null,
-          startDate: payload.startDate ? new Date(payload.startDate) : null,
-          dueDate: payload.dueDate ? new Date(payload.dueDate) : null,
-          estimatedHours: payload.estimatedHours ?? null,
-          tags: writeJson(payload.tags ?? []),
-          parentTaskId: payload.parentTaskId ?? null,
-        },
-        include: TASK_INCLUDE,
-      });
+    const assigneeMap = new Map(assigneeRows.map((a) => [a.id, a]));
+    const validAssignees = assignees.filter((id) => assigneeMap.has(id));
+    const codes = await nextTaskCodes(validAssignees.length);
+    const today = todayInTz(settings.timezone);
+    const isBulk = Boolean(payload.assignToTeamId || payload.assignToDepartmentId);
 
-      await logActivity({
-        taskId: task.id,
-        actorId: user.id,
-        type: 'CREATED',
-        toValue: task.status,
-        note: payload.assignToTeamId || payload.assignToDepartmentId ? 'Bulk assignment' : null,
-      });
-      await notifyAssignment(task);
+    const createdTasks = await Promise.all(
+      validAssignees.map(async (assigneeId, index) => {
+        const assignee = assigneeMap.get(assigneeId)!;
+        const task = await prisma.task.create({
+          data: {
+            code: codes[index],
+            title: payload.title,
+            description: payload.description ?? null,
+            priority: payload.priority,
+            status: settings.autoAcceptTasks ? 'ACCEPTED' : 'ASSIGNED',
+            acceptedAt: settings.autoAcceptTasks ? new Date() : null,
+            assigneeId,
+            createdById: user.id,
+            departmentId: payload.departmentId ?? assignee.departmentId,
+            teamId: payload.teamId ?? payload.assignToTeamId ?? null,
+            startDate: payload.startDate ? new Date(payload.startDate) : null,
+            dueDate: payload.dueDate ? new Date(payload.dueDate) : null,
+            estimatedHours: payload.estimatedHours ?? null,
+            tags: writeJson(payload.tags ?? []),
+            parentTaskId: payload.parentTaskId ?? null,
+          },
+          include: TASK_INCLUDE,
+        });
 
-      // A task assigned during the working day joins today's plan immediately —
-      // the employee does not wait for tomorrow's SOD generation.
-      const today = todayInTz(settings.timezone);
-      await ensureSodForUser(assigneeId, today).catch(() => undefined);
+        await Promise.all([
+          logActivity({
+            taskId: task.id,
+            actorId: user.id,
+            type: 'CREATED',
+            toValue: task.status,
+            note: isBulk ? 'Bulk assignment' : null,
+          }),
+          notifyAssignment(task),
+          // A task assigned during the working day joins today's plan immediately —
+          // the employee does not wait for tomorrow's SOD generation.
+          ensureSodForUser(assigneeId, today).catch(() => undefined),
+        ]);
+        invalidateDashboardCache(assigneeId);
+        return toTaskDto(task);
+      }),
+    );
 
-      created.push(toTaskDto(task));
-    }
+    const created = createdTasks;
 
     await auditFromRequest(req, {
       action: 'task.create',
@@ -407,14 +418,17 @@ tasksRouter.patch(
       data,
       include: TASK_INCLUDE,
     });
-    await refreshOverdue(task.id);
-    await logActivity({
-      taskId: task.id,
-      actorId: user.id,
-      type: 'UPDATED',
-      note: Object.keys(body).join(', '),
-    });
-    await auditFromRequest(req, { action: 'task.update', entity: 'Task', entityId: task.id, meta: body });
+    await Promise.all([
+      refreshOverdue(task.id),
+      logActivity({
+        taskId: task.id,
+        actorId: user.id,
+        type: 'UPDATED',
+        note: Object.keys(body).join(', '),
+      }),
+      auditFromRequest(req, { action: 'task.update', entity: 'Task', entityId: task.id, meta: body }),
+    ]);
+    invalidateDashboardCache(updated.assigneeId ?? undefined);
 
     res.json({ data: toTaskDto(updated) });
   }),
@@ -461,46 +475,53 @@ tasksRouter.post(
       include: TASK_INCLUDE,
     });
 
-    await logActivity({
-      taskId: task.id,
-      actorId: user.id,
-      type: 'STATUS_CHANGED',
-      fromValue: task.status,
-      toValue: target,
-      note: body.note ?? body.blockedReason ?? null,
-    });
+    const sideEffects: Promise<unknown>[] = [
+      logActivity({
+        taskId: task.id,
+        actorId: user.id,
+        type: 'STATUS_CHANGED',
+        fromValue: task.status,
+        toValue: target,
+        note: body.note ?? body.blockedReason ?? null,
+      }),
+      auditFromRequest(req, {
+        action: 'task.status',
+        entity: 'Task',
+        entityId: task.id,
+        meta: { from: task.status, to: target },
+      }),
+    ];
 
-    if (target === 'SUBMITTED_FOR_REVIEW') {
-      const reviewers = new Set([task.createdById, ...(await supervisorsOf(user.id))]);
-      reviewers.delete(user.id);
-      await notifyMany([...reviewers], {
-        type: 'TASK_REVIEW_REQUIRED',
-        title: `Review requested: ${task.title}`,
-        body: `${task.code} submitted by ${user.firstName} ${user.lastName}`,
-        link: `/admin/tasks/${task.id}`,
-        email: true,
-      });
-    }
-
-    if (target === 'BLOCKED') {
-      const watchers = new Set([task.createdById, ...(await supervisorsOf(user.id))]);
+    if (target === 'SUBMITTED_FOR_REVIEW' || target === 'BLOCKED') {
+      const sups = await supervisorsOf(user.id);
+      const watchers = new Set([task.createdById, ...sups]);
       watchers.delete(user.id);
-      await notifyMany([...watchers], {
-        type: 'TASK_BLOCKED',
-        title: `Task blocked: ${task.title}`,
-        body: body.blockedReason,
-        link: `/admin/tasks/${task.id}`,
-        severity: 'WARNING',
-        email: true,
-      });
+      if (target === 'SUBMITTED_FOR_REVIEW') {
+        sideEffects.push(
+          notifyMany([...watchers], {
+            type: 'TASK_REVIEW_REQUIRED',
+            title: `Review requested: ${task.title}`,
+            body: `${task.code} submitted by ${user.firstName} ${user.lastName}`,
+            link: `/admin/tasks/${task.id}`,
+            email: true,
+          }),
+        );
+      } else {
+        sideEffects.push(
+          notifyMany([...watchers], {
+            type: 'TASK_BLOCKED',
+            title: `Task blocked: ${task.title}`,
+            body: body.blockedReason,
+            link: `/admin/tasks/${task.id}`,
+            severity: 'WARNING',
+            email: true,
+          }),
+        );
+      }
     }
 
-    await auditFromRequest(req, {
-      action: 'task.status',
-      entity: 'Task',
-      entityId: task.id,
-      meta: { from: task.status, to: target },
-    });
+    await Promise.all(sideEffects);
+    invalidateDashboardCache(updated.assigneeId ?? user.id);
 
     res.json({ data: toTaskDto(updated), appliedStatus: target });
   }),
@@ -535,14 +556,17 @@ tasksRouter.post(
       include: TASK_INCLUDE,
     });
 
-    await logActivity({
-      taskId: task.id,
-      actorId: user.id,
-      type: 'PROGRESS',
-      fromValue: String(task.progress),
-      toValue: String(body.progress),
-      note: body.note ?? null,
-    });
+    await Promise.all([
+      logActivity({
+        taskId: task.id,
+        actorId: user.id,
+        type: 'PROGRESS',
+        fromValue: String(task.progress),
+        toValue: String(body.progress),
+        note: body.note ?? null,
+      }),
+    ]);
+    invalidateDashboardCache(updated.assigneeId ?? user.id);
 
     res.json({ data: toTaskDto(updated) });
   }),
@@ -569,38 +593,43 @@ tasksRouter.post(
       throw forbidden('That employee is outside your access scope');
     }
 
-    const updated = await prisma.task.update({
-      where: { id: task.id },
-      data: {
-        assigneeId: body.assigneeId,
-        status: CLOSED_TASK_STATUSES.includes(task.status as TaskStatus) ? task.status : 'ASSIGNED',
-        acceptedAt: null,
-      },
-      include: TASK_INCLUDE,
-    });
+    const [updated, settings] = await Promise.all([
+      prisma.task.update({
+        where: { id: task.id },
+        data: {
+          assigneeId: body.assigneeId,
+          status: CLOSED_TASK_STATUSES.includes(task.status as TaskStatus) ? task.status : 'ASSIGNED',
+          acceptedAt: null,
+        },
+        include: TASK_INCLUDE,
+      }),
+      getSettings(),
+    ]);
 
-    await logActivity({
-      taskId: task.id,
-      actorId: user.id,
-      type: 'ASSIGNED',
-      fromValue: task.assigneeId,
-      toValue: body.assigneeId,
-      note: body.note ?? null,
-    });
-    await notifyAssignment(updated, true);
-    if (task.assigneeId && task.assigneeId !== body.assigneeId) {
-      await notify({
-        userId: task.assigneeId,
-        type: 'TASK_REASSIGNED',
-        title: `Task moved to someone else: ${task.title}`,
-        body: task.code,
-        link: `/tasks/${task.id}`,
-      });
-    }
-
-    const settings = await getSettings();
-    await ensureSodForUser(body.assigneeId, todayInTz(settings.timezone)).catch(() => undefined);
-    await auditFromRequest(req, { action: 'task.reassign', entity: 'Task', entityId: task.id, meta: body });
+    await Promise.all([
+      logActivity({
+        taskId: task.id,
+        actorId: user.id,
+        type: 'ASSIGNED',
+        fromValue: task.assigneeId,
+        toValue: body.assigneeId,
+        note: body.note ?? null,
+      }),
+      notifyAssignment(updated, true),
+      task.assigneeId && task.assigneeId !== body.assigneeId
+        ? notify({
+            userId: task.assigneeId,
+            type: 'TASK_REASSIGNED',
+            title: `Task moved to someone else: ${task.title}`,
+            body: task.code,
+            link: `/tasks/${task.id}`,
+          })
+        : Promise.resolve(),
+      ensureSodForUser(body.assigneeId, todayInTz(settings.timezone)).catch(() => undefined),
+      auditFromRequest(req, { action: 'task.reassign', entity: 'Task', entityId: task.id, meta: body }),
+    ]);
+    invalidateDashboardCache(body.assigneeId);
+    if (task.assigneeId) invalidateDashboardCache(task.assigneeId);
 
     res.json({ data: toTaskDto(updated) });
   }),
@@ -642,36 +671,37 @@ tasksRouter.post(
       include: TASK_INCLUDE,
     });
 
-    await logActivity({
-      taskId: task.id,
-      actorId: user.id,
-      type: 'REVIEW',
-      fromValue: task.status,
-      toValue: target,
-      note: body.notes ?? null,
-    });
-
-    if (task.assigneeId) {
-      await notify({
-        userId: task.assigneeId,
-        type: body.action === 'APPROVE' ? 'TASK_APPROVED' : 'TASK_CHANGES_REQUIRED',
-        title:
-          body.action === 'APPROVE'
-            ? `Task approved: ${task.title}`
-            : `Changes required: ${task.title}`,
-        body: body.notes,
-        link: `/tasks/${task.id}`,
-        severity: body.action === 'APPROVE' ? 'INFO' : 'WARNING',
-        email: true,
-      });
-    }
-
-    await auditFromRequest(req, {
-      action: 'task.review',
-      entity: 'Task',
-      entityId: task.id,
-      meta: { action: body.action },
-    });
+    await Promise.all([
+      logActivity({
+        taskId: task.id,
+        actorId: user.id,
+        type: 'REVIEW',
+        fromValue: task.status,
+        toValue: target,
+        note: body.notes ?? null,
+      }),
+      task.assigneeId
+        ? notify({
+            userId: task.assigneeId,
+            type: body.action === 'APPROVE' ? 'TASK_APPROVED' : 'TASK_CHANGES_REQUIRED',
+            title:
+              body.action === 'APPROVE'
+                ? `Task approved: ${task.title}`
+                : `Changes required: ${task.title}`,
+            body: body.notes,
+            link: `/tasks/${task.id}`,
+            severity: body.action === 'APPROVE' ? 'INFO' : 'WARNING',
+            email: true,
+          })
+        : Promise.resolve(),
+      auditFromRequest(req, {
+        action: 'task.review',
+        entity: 'Task',
+        entityId: task.id,
+        meta: { action: body.action },
+      }),
+    ]);
+    invalidateDashboardCache(task.assigneeId ?? undefined);
 
     res.json({ data: toTaskDto(updated) });
   }),
@@ -690,8 +720,11 @@ tasksRouter.delete(
       data: { status: 'CANCELLED', ...statusSideEffects('CANCELLED') },
       include: TASK_INCLUDE,
     });
-    await logActivity({ taskId: task.id, actorId: user.id, type: 'STATUS_CHANGED', fromValue: task.status, toValue: 'CANCELLED' });
-    await auditFromRequest(req, { action: 'task.cancel', entity: 'Task', entityId: task.id });
+    await Promise.all([
+      logActivity({ taskId: task.id, actorId: user.id, type: 'STATUS_CHANGED', fromValue: task.status, toValue: 'CANCELLED' }),
+      auditFromRequest(req, { action: 'task.cancel', entity: 'Task', entityId: task.id }),
+    ]);
+    invalidateDashboardCache(updated.assigneeId ?? undefined);
 
     res.json({ data: toTaskDto(updated) });
   }),
@@ -719,19 +752,22 @@ tasksRouter.post(
       data: { taskId: task.id, authorId: user.id, body: body.body, isInternal: body.isInternal },
       include: { author: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } } },
     });
-    await logActivity({ taskId: task.id, actorId: user.id, type: 'COMMENT' });
 
     const recipients = new Set<string>([task.createdById]);
     if (task.assigneeId) recipients.add(task.assigneeId);
     recipients.delete(user.id);
-    if (!body.isInternal) {
-      await notifyMany([...recipients], {
-        type: 'TASK_COMMENT',
-        title: `New comment on ${task.code}`,
-        body: `${user.firstName}: ${body.body.slice(0, 120)}`,
-        link: `/tasks/${task.id}`,
-      });
-    }
+
+    await Promise.all([
+      logActivity({ taskId: task.id, actorId: user.id, type: 'COMMENT' }),
+      !body.isInternal
+        ? notifyMany([...recipients], {
+            type: 'TASK_COMMENT',
+            title: `New comment on ${task.code}`,
+            body: `${user.firstName}: ${body.body.slice(0, 120)}`,
+            link: `/tasks/${task.id}`,
+          })
+        : Promise.resolve(),
+    ]);
 
     res.status(201).json({ data: comment });
   }),

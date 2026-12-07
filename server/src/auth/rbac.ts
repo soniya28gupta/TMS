@@ -29,10 +29,13 @@ export type AuthUser = {
 };
 
 const AUTH_USER_CACHE_TTL_MS = 15_000;
+const VISIBLE_IDS_CACHE_TTL_MS = 10_000;
 const authUserCache = new Map<string, { user: AuthUser; expiresAt: number }>();
 const authUserInFlight = new Map<string, Promise<AuthUser | null>>();
+const visibleIdsCache = new Map<string, { ids: string[]; expiresAt: number }>();
 
 export function invalidateAuthUserCache(userId?: string): void {
+  visibleIdsCache.clear();
   if (userId) {
     authUserCache.delete(userId);
   } else {
@@ -132,52 +135,63 @@ export function hasScopeAtLeast(user: AuthUser, base: string, minimum: Scope): b
 export async function visibleUserIds(user: AuthUser, scope: Scope): Promise<string[] | null> {
   if (scope === 'all') return null;
 
-  // Active access grants assigned to this user by admin/founder
+  const cacheKey = `${user.id}:${scope}:${user.departmentId ?? ''}:${user.teamIds.join(',')}`;
+  const cached = visibleIdsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.ids;
+  }
+
   const now = new Date();
-  const activeGrants = await prisma.userAccessGrant.findMany({
+  const grantsPromise = prisma.userAccessGrant.findMany({
     where: {
       granteeId: user.id,
       OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
     },
     select: { targetUserId: true },
   });
-  const grantedIds = activeGrants.map((g) => g.targetUserId);
 
-  if (scope === 'own') return [...new Set([user.id, ...grantedIds])];
+  if (scope === 'own') {
+    const activeGrants = await grantsPromise;
+    const result = [...new Set([user.id, ...activeGrants.map((g) => g.targetUserId)])];
+    visibleIdsCache.set(cacheKey, { ids: result, expiresAt: Date.now() + VISIBLE_IDS_CACHE_TTL_MS });
+    return result;
+  }
 
-  // The whole reporting line: a manager sees their own subtree and nothing
-  // else, however wide or deep it runs.
   if (scope === 'reports') {
-    const subtree = await subtreeUserIds(user.id);
-    return [...new Set([...subtree, ...grantedIds])];
+    const [subtree, activeGrants] = await Promise.all([subtreeUserIds(user.id), grantsPromise]);
+    const result = [...new Set([...subtree, ...activeGrants.map((g) => g.targetUserId)])];
+    visibleIdsCache.set(cacheKey, { ids: result, expiresAt: Date.now() + VISIBLE_IDS_CACHE_TTL_MS });
+    return result;
   }
 
-  const ids = new Set<string>([user.id, ...grantedIds]);
-
-  // Direct reports are always visible to whoever manages them.
-  const reports = await prisma.user.findMany({
-    where: { managerId: user.id },
-    select: { id: true },
-  });
-  reports.forEach((r) => ids.add(r.id));
-
-  if (scope === 'team' && user.teamIds.length) {
-    const members = await prisma.teamMember.findMany({
-      where: { teamId: { in: user.teamIds } },
-      select: { userId: true },
-    });
-    members.forEach((m) => ids.add(m.userId));
-  }
-
-  if (scope === 'department' && user.departmentId) {
-    const peers = await prisma.user.findMany({
-      where: { departmentId: user.departmentId },
+  const [activeGrants, reports, teamMembers, deptPeers] = await Promise.all([
+    grantsPromise,
+    prisma.user.findMany({
+      where: { managerId: user.id },
       select: { id: true },
-    });
-    peers.forEach((p) => ids.add(p.id));
-  }
+    }),
+    scope === 'team' && user.teamIds.length
+      ? prisma.teamMember.findMany({
+          where: { teamId: { in: user.teamIds } },
+          select: { userId: true },
+        })
+      : Promise.resolve([]),
+    scope === 'department' && user.departmentId
+      ? prisma.user.findMany({
+          where: { departmentId: user.departmentId },
+          select: { id: true },
+        })
+      : Promise.resolve([]),
+  ]);
 
-  return [...ids];
+  const ids = new Set<string>([user.id, ...activeGrants.map((g) => g.targetUserId)]);
+  reports.forEach((r) => ids.add(r.id));
+  teamMembers.forEach((m) => ids.add(m.userId));
+  deptPeers.forEach((p) => ids.add(p.id));
+
+  const result = [...ids];
+  visibleIdsCache.set(cacheKey, { ids: result, expiresAt: Date.now() + VISIBLE_IDS_CACHE_TTL_MS });
+  return result;
 }
 
 /** Convenience: resolve `base` to a Prisma `where` fragment on a user column. */

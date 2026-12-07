@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PageHeader } from '../../components/Layout';
 import {
@@ -17,18 +17,24 @@ import {
   Table,
   Textarea,
 } from '../../components/ui';
-import { api, queryString } from '../../lib/api';
+import { api, getCachedData, queryString } from '../../lib/api';
 import { formatDate } from '../../lib/format';
 import type { Paginated, Task, User } from '../../lib/types';
 
 export default function AdminTasks() {
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [meta, setMeta] = useState({ page: 1, pageSize: 15, total: 0, totalPages: 1 });
-  const [loading, setLoading] = useState(true);
+  const initialQuery = queryString({ page: 1, pageSize: 15 });
+  const cachedTasks = getCachedData<Paginated<Task>>(`/tasks${initialQuery}`);
+  const cachedEmployees = getCachedData<{ data: User[] }>('/employees?pageSize=100');
+  const cachedDepartments = getCachedData<{ data: { id: string; name: string }[] }>('/org/departments');
+
+  const [tasks, setTasks] = useState<Task[]>(cachedTasks?.data ?? []);
+  const [meta, setMeta] = useState(cachedTasks?.meta ?? { page: 1, pageSize: 15, total: 0, totalPages: 1 });
+  const [loading, setLoading] = useState(!cachedTasks);
   const [error, setError] = useState<string | null>(null);
 
   // Filters
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [status, setStatus] = useState('');
   const [priority, setPriority] = useState('');
   const [assigneeId, setAssigneeId] = useState('');
@@ -36,12 +42,13 @@ export default function AdminTasks() {
   const [page, setPage] = useState(1);
 
   // Select dropdowns
-  const [employees, setEmployees] = useState<User[]>([]);
-  const [departments, setDepartments] = useState<{ id: string; name: string }[]>([]);
+  const [employees, setEmployees] = useState<User[]>(cachedEmployees?.data ?? []);
+  const [departments, setDepartments] = useState<{ id: string; name: string }[]>(cachedDepartments?.data ?? []);
 
   // Create Task Modal
   const [createOpen, setCreateOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [form, setForm] = useState({
     title: '',
@@ -54,10 +61,24 @@ export default function AdminTasks() {
     estimatedHours: '8',
   });
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const loadTasks = async () => {
-    try {
+    const query = queryString({ search: debouncedSearch, status, priority, assigneeId, departmentId, page, pageSize: 15 });
+    const cached = getCachedData<Paginated<Task>>(`/tasks${query}`);
+    if (cached) {
+      setTasks(cached.data);
+      setMeta(cached.meta);
+      setLoading(false);
+    } else {
       setLoading(true);
-      const query = queryString({ search, status, priority, assigneeId, departmentId, page, pageSize: 15 });
+    }
+    try {
       const res = await api.get<Paginated<Task>>(`/tasks${query}`);
       setTasks(res.data);
       setMeta(res.meta);
@@ -69,8 +90,8 @@ export default function AdminTasks() {
   };
 
   useEffect(() => {
-    loadTasks();
-  }, [search, status, priority, assigneeId, departmentId, page]);
+    void loadTasks();
+  }, [debouncedSearch, status, priority, assigneeId, departmentId, page]);
 
   useEffect(() => {
     async function loadDropdowns() {
@@ -85,11 +106,13 @@ export default function AdminTasks() {
         // quiet fail
       }
     }
-    loadDropdowns();
+    void loadDropdowns();
   }, []);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     try {
       setSubmitting(true);
       setFormError(null);
@@ -114,10 +137,11 @@ export default function AdminTasks() {
         dueDate: '',
         estimatedHours: '8',
       });
-      loadTasks();
+      void loadTasks();
     } catch (err: any) {
       setFormError(err.message || 'Failed to create task');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

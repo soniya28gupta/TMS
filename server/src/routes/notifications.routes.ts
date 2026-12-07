@@ -59,14 +59,16 @@ notificationsRouter.get(
     }
 
     const where = { userId: user.id, ...(q.unreadOnly ? { isRead: false } : {}) };
-    const [rows, total, unread] = await Promise.all([
+    const [rows, total, unreadCount] = await Promise.all([
       prisma.notification.findMany({
         where,
         orderBy: { createdAt: 'desc' },
         ...skipTake(q.page, q.pageSize),
         select: {
           id: true,
+          userId: true,
           type: true,
+          severity: true,
           title: true,
           body: true,
           link: true,
@@ -76,12 +78,12 @@ notificationsRouter.get(
         },
       }),
       prisma.notification.count({ where }),
-      q.unreadOnly ? prisma.notification.count({ where: { userId: user.id, isRead: false } }) : Promise.resolve(-1),
+      q.unreadOnly ? Promise.resolve(-1) : prisma.notification.count({ where: { userId: user.id, isRead: false } }),
     ]);
 
     const payload = {
       ...paginated(rows, total, q.page, q.pageSize),
-      unread: unread >= 0 ? unread : total,
+      unread: unreadCount >= 0 ? unreadCount : total,
     };
 
     setCachedNotif(cacheKey, payload);

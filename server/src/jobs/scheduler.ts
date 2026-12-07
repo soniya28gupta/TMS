@@ -40,7 +40,13 @@ async function once(key: string, day: string, fn: () => Promise<unknown>): Promi
 }
 
 export async function tick(now = new Date()): Promise<void> {
-  const settings = await getSettings();
+  let settings;
+  try {
+    settings = await getSettings();
+  } catch (error) {
+    console.error('[scheduler] tick skipped — could not load settings:', (error as Error).message);
+    return;
+  }
   const tz = settings.timezone;
   const day = todayInTz(tz, now);
   const time = timeInTz(tz, now);
@@ -97,7 +103,9 @@ let task: ScheduledTask | null = null;
 export function startScheduler(): void {
   if (task) return;
   task = cron.schedule('* * * * *', () => {
-    void tick();
+    void tick().catch((err) => {
+      console.error('[scheduler] unexpected tick error:', err);
+    });
   });
   console.log('[scheduler] started — 1-minute tick driving SOD/EOD/recurring/overdue jobs');
 }

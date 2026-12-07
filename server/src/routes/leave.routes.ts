@@ -18,10 +18,25 @@ import { auditFromRequest } from '../services/audit.service';
 export const leaveRouter = Router();
 leaveRouter.use(authenticate);
 
+const LEAVE_META_TTL_MS = 60_000;
+const leaveMetaCache = new Map<string, { expiresAt: number; payload: unknown }>();
+
+export function invalidateLeaveMetaCache(): void {
+  leaveMetaCache.clear();
+}
+
 leaveRouter.get(
   '/types',
   handler(async (_req, res) => {
-    res.json({ data: await prisma.leaveType.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } }) });
+    const now = Date.now();
+    const hit = leaveMetaCache.get('types');
+    if (hit && hit.expiresAt > now) {
+      res.json(hit.payload);
+      return;
+    }
+    const payload = { data: await prisma.leaveType.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } }) };
+    leaveMetaCache.set('types', { expiresAt: now + LEAVE_META_TTL_MS, payload });
+    res.json(payload);
   }),
 );
 
@@ -50,12 +65,21 @@ leaveRouter.get(
       req.query,
     );
     const year = q.year ?? new Date().getUTCFullYear();
-    res.json({
+    const key = `holidays:${year}`;
+    const now = Date.now();
+    const hit = leaveMetaCache.get(key);
+    if (hit && hit.expiresAt > now) {
+      res.json(hit.payload);
+      return;
+    }
+    const payload = {
       data: await prisma.holiday.findMany({
         where: { date: { gte: `${year}-01-01`, lte: `${year}-12-31` } },
         orderBy: { date: 'asc' },
       }),
-    });
+    };
+    leaveMetaCache.set(key, { expiresAt: now + LEAVE_META_TTL_MS, payload });
+    res.json(payload);
   }),
 );
 

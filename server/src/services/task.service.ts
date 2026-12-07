@@ -65,25 +65,35 @@ export function toTaskDto(task: TaskWithIncludes) {
   };
 }
 
-/** Sequential, human-friendly codes (TSK-000042) with a small retry window. */
-export async function nextTaskCode(): Promise<string> {
+/** Sequential, human-friendly codes (TSK-000042) with batch reservation and a small retry window. */
+export async function nextTaskCodes(count: number): Promise<string[]> {
+  if (count <= 0) return [];
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const current = await prisma.setting.findUnique({ where: { key: 'taskSequence' } });
-    const next = Number(current?.value ?? '0') + 1;
+    const start = Number(current?.value ?? '0') + 1;
+    const end = start + count - 1;
     try {
       await prisma.setting.upsert({
         where: { key: 'taskSequence' },
-        create: { key: 'taskSequence', value: String(next) },
-        update: { value: String(next) },
+        create: { key: 'taskSequence', value: String(end) },
+        update: { value: String(end) },
       });
-      const code = `TSK-${String(next).padStart(6, '0')}`;
-      const clash = await prisma.task.findUnique({ where: { code }, select: { id: true } });
-      if (!clash) return code;
+      const codes = Array.from({ length: count }, (_, i) => `TSK-${String(start + i).padStart(6, '0')}`);
+      const clashes = await prisma.task.findMany({
+        where: { code: { in: codes } },
+        select: { code: true },
+      });
+      if (clashes.length === 0) return codes;
     } catch {
       /* retry */
     }
   }
-  return `TSK-${Date.now().toString(36).toUpperCase()}`;
+  const prefix = Date.now().toString(36).toUpperCase();
+  return Array.from({ length: count }, (_, i) => `TSK-${prefix}${i > 0 ? `-${i}` : ''}`);
+}
+
+export async function nextTaskCode(): Promise<string> {
+  return (await nextTaskCodes(1))[0];
 }
 
 export async function logActivity(input: {

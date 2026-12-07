@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { PageHeader } from '../../components/Layout';
 import {
@@ -17,7 +17,7 @@ import {
   Spinner,
   Textarea,
 } from '../../components/ui';
-import { api, queryString } from '../../lib/api';
+import { api, getCachedData, queryString } from '../../lib/api';
 import { formatDate, PROJECT_STATUS_LABELS, PROJECT_STATUS_STYLES } from '../../lib/format';
 import { useAuth } from '../../lib/auth';
 import type { Paginated, Project, User } from '../../lib/types';
@@ -36,14 +36,20 @@ interface ProjectStats {
 
 export default function Projects() {
   const { user, can } = useAuth();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [stats, setStats] = useState<ProjectStats | null>(null);
-  const [meta, setMeta] = useState({ page: 1, pageSize: 12, total: 0, totalPages: 1 });
-  const [loading, setLoading] = useState(true);
+  const initialQuery = queryString({ page: 1, pageSize: 12 });
+  const cachedProjects = getCachedData<Paginated<Project>>(`/projects${initialQuery}`);
+  const cachedStats = getCachedData<ProjectStats>('/projects/stats');
+  const cachedDepartments = getCachedData<{ data: { id: string; name: string }[] }>('/org/departments');
+
+  const [projects, setProjects] = useState<Project[]>(cachedProjects?.data ?? []);
+  const [stats, setStats] = useState<ProjectStats | null>(cachedStats);
+  const [meta, setMeta] = useState(cachedProjects?.meta ?? { page: 1, pageSize: 12, total: 0, totalPages: 1 });
+  const [loading, setLoading] = useState(!cachedProjects);
   const [error, setError] = useState<string | null>(null);
 
   // Filters
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [status, setStatus] = useState('');
   const [departmentId, setDepartmentId] = useState('');
   const [page, setPage] = useState(1);
@@ -51,8 +57,9 @@ export default function Projects() {
   // Create Project Modal
   const [createOpen, setCreateOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [employees, setEmployees] = useState<User[]>([]);
-  const [departments, setDepartments] = useState<{ id: string; name: string }[]>([]);
+  const [departments, setDepartments] = useState<{ id: string; name: string }[]>(cachedDepartments?.data ?? []);
   const [form, setForm] = useState({
     name: '',
     description: '',
@@ -81,10 +88,24 @@ export default function Projects() {
     }
   };
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
   const loadProjects = async () => {
-    try {
+    const query = queryString({ search: debouncedSearch, status, departmentId, page, pageSize: 12 });
+    const cached = getCachedData<Paginated<Project>>(`/projects${query}`);
+    if (cached) {
+      setProjects(cached.data || []);
+      setMeta(cached.meta);
+      setLoading(false);
+    } else {
       setLoading(true);
-      const query = queryString({ search, status, departmentId, page, pageSize: 12 });
+    }
+    try {
       const res = await api.get<Paginated<Project>>(`/projects${query}`);
       setProjects(res.data || []);
       setMeta(res.meta);
@@ -96,28 +117,29 @@ export default function Projects() {
   };
 
   useEffect(() => {
-    loadProjects();
-    loadStats();
-  }, [search, status, departmentId, page]);
+    void loadProjects();
+  }, [debouncedSearch, status, departmentId, page]);
 
   useEffect(() => {
-    async function loadOptions() {
-      try {
-        const [eRes, dRes] = await Promise.all([
-          api.get<{ data: User[] }>('/employees?pageSize=100'),
-          api.get<{ data: { id: string; name: string }[] }>('/org/departments'),
-        ]);
-        setEmployees(eRes.data || []);
-        setDepartments(dRes.data || []);
-      } catch {
-        // ignore
-      }
-    }
-    if (canCreate) loadOptions();
-  }, [canCreate]);
+    void loadStats();
+    api
+      .get<{ data: { id: string; name: string }[] }>('/org/departments')
+      .then((dRes) => setDepartments(dRes.data || []))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!canCreate || !createOpen || employees.length > 0) return;
+    api
+      .get<{ data: User[] }>('/employees?pageSize=100')
+      .then((eRes) => setEmployees(eRes.data || []))
+      .catch(() => undefined);
+  }, [canCreate, createOpen, employees.length]);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     try {
       setSubmitting(true);
       await api.post('/projects', {
@@ -136,11 +158,12 @@ export default function Projects() {
         status: 'NOT_STARTED',
         progress: 0,
       });
-      loadProjects();
-      loadStats();
+      void loadProjects();
+      void loadStats();
     } catch (err: any) {
       alert(err.message || 'Failed to create project');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

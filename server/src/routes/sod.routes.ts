@@ -24,6 +24,7 @@ import { todayInTz } from '../lib/dates';
 import { badRequest, forbidden, notFound } from '../lib/errors';
 import { SOD_ITEM_STATUS, TASK_PRIORITY } from '../constants';
 import { auditFromRequest } from '../services/audit.service';
+import { invalidateDashboardCache } from './dashboard.routes';
 
 export const sodRouter = Router();
 sodRouter.use(authenticate);
@@ -35,9 +36,11 @@ sodRouter.get(
   '/today',
   handler(async (req, res) => {
     const user = currentUser(req);
-    const sod = await getOrCreateTodaySod(user.id);
     const ctx = await loadDayContext();
-    const tasks = await todaysTasksFor(user.id, todayInTz(ctx.timezone), ctx.timezone);
+    const [sod, tasks] = await Promise.all([
+      getOrCreateTodaySod(user.id),
+      todaysTasksFor(user.id, todayInTz(ctx.timezone), ctx.timezone),
+    ]);
     res.json({ data: sod, taskCount: tasks.length });
   }),
 );
@@ -118,6 +121,7 @@ sodRouter.post(
     const date = parse(dateParam, req.params.date);
     const body = parse(submitSchema, req.body);
     const sod = await submitSod(user.id, date, body);
+    invalidateDashboardCache(user.id);
     res.json({ data: sod });
   }),
 );
@@ -156,6 +160,7 @@ sodRouter.post(
       if (!can(user, 'sod.selfEntry')) throw forbidden('Missing permission: sod.selfEntry');
       const item = await addSodEntry(user.id, date, body, actor, 'SELF');
       await auditFromRequest(req, { action: 'sod.self_entry', entity: 'SodItem', entityId: item.id });
+      invalidateDashboardCache(user.id);
       res.status(201).json({ data: [item], count: 1 });
       return;
     }
@@ -172,6 +177,7 @@ sodRouter.post(
       entity: 'SodItem',
       meta: { date, count: items.length, title: body.title },
     });
+    for (const target of targets) invalidateDashboardCache(target);
     res.status(201).json({ data: items, count: items.length });
   }),
 );
@@ -190,7 +196,9 @@ sodRouter.patch(
       }),
       req.body,
     );
-    res.json({ data: await updateSodItem(req.params.id, user.id, body) });
+    const updated = await updateSodItem(req.params.id, user.id, body);
+    invalidateDashboardCache(user.id);
+    res.json({ data: updated });
   }),
 );
 
@@ -199,6 +207,7 @@ sodRouter.delete(
   handler(async (req, res) => {
     const user = currentUser(req);
     await deleteSodItem(req.params.id, user.id, can(user, 'sod.assign'));
+    invalidateDashboardCache(user.id);
     res.json({ ok: true });
   }),
 );

@@ -4,6 +4,7 @@ import { prisma } from '../db';
 import { handler, paginated, parse } from '../lib/http';
 import { badRequest, forbidden, notFound } from '../lib/errors';
 import { authenticate, currentUser } from '../auth/middleware';
+import { invalidateDashboardCache } from './dashboard.routes';
 import { notify, notifyMany } from '../services/notification.service';
 import { persistUpload, uploadTo, deleteStoredFile, sendStoredFile } from '../services/storage.service';
 import { auditFromRequest } from '../services/audit.service';
@@ -196,25 +197,12 @@ projectsRouter.get(
       };
     }
 
-    const [
-      total,
-      notStarted,
-      planning,
-      inProgress,
-      onHold,
-      underReview,
-      completed,
-      rejected,
-      pendingApprovals,
-    ] = await Promise.all([
-      prisma.project.count({ where: projectWhere }),
-      prisma.project.count({ where: { ...projectWhere, status: 'NOT_STARTED' } }),
-      prisma.project.count({ where: { ...projectWhere, status: 'PLANNING' } }),
-      prisma.project.count({ where: { ...projectWhere, status: 'IN_PROGRESS' } }),
-      prisma.project.count({ where: { ...projectWhere, status: 'ON_HOLD' } }),
-      prisma.project.count({ where: { ...projectWhere, status: 'UNDER_REVIEW' } }),
-      prisma.project.count({ where: { ...projectWhere, status: 'COMPLETED' } }),
-      prisma.project.count({ where: { ...projectWhere, status: 'REJECTED' } }),
+    const [statusGroups, pendingApprovals] = await Promise.all([
+      prisma.project.groupBy({
+        by: ['status'],
+        where: projectWhere,
+        _count: { _all: true },
+      }),
       prisma.projectSubmission.count({
         where: {
           status: 'PENDING',
@@ -223,15 +211,22 @@ projectsRouter.get(
       }),
     ]);
 
+    const counts: Record<string, number> = {};
+    let total = 0;
+    for (const g of statusGroups) {
+      counts[g.status] = g._count._all;
+      total += g._count._all;
+    }
+
     res.json({
       total,
-      notStarted,
-      planning,
-      inProgress,
-      onHold,
-      underReview,
-      completed,
-      rejected,
+      notStarted: counts.NOT_STARTED ?? 0,
+      planning: counts.PLANNING ?? 0,
+      inProgress: counts.IN_PROGRESS ?? 0,
+      onHold: counts.ON_HOLD ?? 0,
+      underReview: counts.UNDER_REVIEW ?? 0,
+      completed: counts.COMPLETED ?? 0,
+      rejected: counts.REJECTED ?? 0,
       pendingApprovals,
     });
   }),
@@ -470,26 +465,33 @@ projectsRouter.patch(
       },
     });
 
+    const sideEffects: Promise<unknown>[] = [
+      auditFromRequest(req, {
+        action: 'project.update',
+        entity: 'Project',
+        entityId: project.id,
+        meta: { changes: body },
+      }),
+    ];
+
     if (body.progress !== undefined && body.progress !== project.progress) {
       const recipientIds = new Set<string>();
       if (project.managerId) recipientIds.add(project.managerId);
       if (project.createdById) recipientIds.add(project.createdById);
       recipientIds.delete(user.id);
 
-      await notifyMany([...recipientIds], {
-        type: 'PROJECT_PROGRESS_CHANGED',
-        title: `Progress updated on ${project.name}`,
-        body: `${user.firstName} updated progress to ${body.progress}%`,
-        link: `/projects/${project.id}`,
-      });
+      sideEffects.push(
+        notifyMany([...recipientIds], {
+          type: 'PROJECT_PROGRESS_CHANGED',
+          title: `Progress updated on ${project.name}`,
+          body: `${user.firstName} updated progress to ${body.progress}%`,
+          link: `/projects/${project.id}`,
+        }),
+      );
     }
 
-    await auditFromRequest(req, {
-      action: 'project.update',
-      entity: 'Project',
-      entityId: project.id,
-      meta: { changes: body },
-    });
+    await Promise.all(sideEffects);
+    invalidateDashboardCache();
 
     res.json(updated);
   }),
@@ -545,28 +547,11 @@ projectsRouter.post(
       },
     });
 
-    // Link any newly uploaded attachments to this progress update
-    if (body.attachmentIds && body.attachmentIds.length > 0) {
-      await prisma.projectAttachment.updateMany({
-        where: {
-          id: { in: body.attachmentIds },
-          projectId: project.id,
-        },
-        data: {
-          progressUpdateId: update.id,
-        },
-      });
-    }
-
     // Automatically update project progress and status
     const projectUpdateData: any = { progress: newProgress };
     if (newProgress > 0 && (project.status === 'NOT_STARTED' || project.status === 'PLANNING')) {
       projectUpdateData.status = 'IN_PROGRESS';
     }
-    await prisma.project.update({
-      where: { id: project.id },
-      data: projectUpdateData,
-    });
 
     // Notify project manager and team members
     const recipientIds = new Set<string>();
@@ -575,20 +560,37 @@ projectsRouter.post(
     project.members.forEach((m) => recipientIds.add(m.userId));
     recipientIds.delete(user.id);
 
-    await notifyMany([...recipientIds], {
-      type: 'PROJECT_UPDATE_SUBMITTED',
-      title: `${body.updateType === 'DAILY' ? 'Daily' : 'Weekly'} Update on ${project.name}`,
-      body: `${user.firstName} submitted an update: Progress is now ${newProgress}%.`,
-      link: `/projects/${project.id}`,
-    });
+    await Promise.all([
+      body.attachmentIds && body.attachmentIds.length > 0
+        ? prisma.projectAttachment.updateMany({
+            where: {
+              id: { in: body.attachmentIds },
+              projectId: project.id,
+            },
+            data: {
+              progressUpdateId: update.id,
+            },
+          })
+        : Promise.resolve(),
+      prisma.project.update({
+        where: { id: project.id },
+        data: projectUpdateData,
+      }),
+      notifyMany([...recipientIds], {
+        type: 'PROJECT_UPDATE_SUBMITTED',
+        title: `${body.updateType === 'DAILY' ? 'Daily' : 'Weekly'} Update on ${project.name}`,
+        body: `${user.firstName} submitted an update: Progress is now ${newProgress}%.`,
+        link: `/projects/${project.id}`,
+      }),
+      auditFromRequest(req, {
+        action: 'project.progress_update',
+        entity: 'Project',
+        entityId: project.id,
+        meta: { updateId: update.id, updateType: body.updateType, newProgress },
+      }),
+    ]);
 
-    await auditFromRequest(req, {
-      action: 'project.progress_update',
-      entity: 'Project',
-      entityId: project.id,
-      meta: { updateId: update.id, updateType: body.updateType, newProgress },
-    });
-
+    invalidateDashboardCache();
     res.status(201).json(update);
   }),
 );
@@ -759,58 +761,58 @@ projectsRouter.post(
       },
     });
 
-    // Link any attachments provided
-    if (body.attachmentIds && body.attachmentIds.length > 0) {
-      await prisma.projectAttachment.updateMany({
-        where: {
-          id: { in: body.attachmentIds },
-          projectId: project.id,
-        },
+    // Fetch management recipients alongside attachment/project updates
+    const [, , managementUsers] = await Promise.all([
+      body.attachmentIds && body.attachmentIds.length > 0
+        ? prisma.projectAttachment.updateMany({
+            where: {
+              id: { in: body.attachmentIds },
+              projectId: project.id,
+            },
+            data: {
+              submissionId: submission.id,
+            },
+          })
+        : Promise.resolve(),
+      prisma.project.update({
+        where: { id: project.id },
         data: {
-          submissionId: submission.id,
+          status: 'UNDER_REVIEW',
+          progress: body.finalProgress,
         },
-      });
-    }
-
-    // Update project status to UNDER_REVIEW and sync final progress
-    await prisma.project.update({
-      where: { id: project.id },
-      data: {
-        status: 'UNDER_REVIEW',
-        progress: body.finalProgress,
-      },
-    });
-
-    // Notify Super Admin, HR Admin, and Project Manager
-    const managementUsers = await prisma.user.findMany({
-      where: {
-        OR: [
-          { role: { key: { in: ['SUPER_ADMIN', 'HR_ADMIN'] } } },
-          project.managerId ? { id: project.managerId } : undefined,
-        ].filter(Boolean) as any[],
-        status: 'ACTIVE',
-      },
-      select: { id: true },
-    });
+      }),
+      prisma.user.findMany({
+        where: {
+          OR: [
+            { role: { key: { in: ['SUPER_ADMIN', 'HR_ADMIN'] } } },
+            project.managerId ? { id: project.managerId } : undefined,
+          ].filter(Boolean) as any[],
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      }),
+    ]);
 
     const recipientIds = new Set<string>(managementUsers.map((u) => u.id));
     recipientIds.delete(user.id);
 
-    await notifyMany([...recipientIds], {
-      type: 'PROJECT_SUBMITTED_FOR_REVIEW',
-      title: `Project Submitted: ${project.name}`,
-      body: `${user.firstName} submitted ${project.name} for final management review and approval.`,
-      link: `/projects/${project.id}`,
-      severity: 'WARNING',
-    });
+    await Promise.all([
+      notifyMany([...recipientIds], {
+        type: 'PROJECT_SUBMITTED_FOR_REVIEW',
+        title: `Project Submitted: ${project.name}`,
+        body: `${user.firstName} submitted ${project.name} for final management review and approval.`,
+        link: `/projects/${project.id}`,
+        severity: 'WARNING',
+      }),
+      auditFromRequest(req, {
+        action: 'project.submit_for_review',
+        entity: 'Project',
+        entityId: project.id,
+        meta: { submissionId: submission.id, progress: body.finalProgress },
+      }),
+    ]);
 
-    await auditFromRequest(req, {
-      action: 'project.submit_for_review',
-      entity: 'Project',
-      entityId: project.id,
-      meta: { submissionId: submission.id, progress: body.finalProgress },
-    });
-
+    invalidateDashboardCache();
     res.status(201).json(submission);
   }),
 );

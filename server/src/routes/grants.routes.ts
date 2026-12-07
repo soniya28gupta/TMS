@@ -4,11 +4,12 @@ import { prisma } from '../db';
 import { handler, parse } from '../lib/http';
 import { forbidden } from '../lib/errors';
 import { authenticate, currentUser } from '../auth/middleware';
+import { invalidateAuthUserCache } from '../auth/rbac';
 
 export const grantsRouter = Router();
 grantsRouter.use(authenticate);
 
-const GRANTS_CACHE_TTL_MS = 5000;
+const GRANTS_CACHE_TTL_MS = 30_000;
 let grantsCache: { expiresAt: number; payload: unknown } | null = null;
 
 function getCachedGrants<T>(): T | null {
@@ -29,6 +30,7 @@ function setCachedGrants(payload: unknown): void {
 
 function invalidateGrantsCache(): void {
   grantsCache = null;
+  invalidateAuthUserCache();
 }
 
 const createGrantSchema = z.object({

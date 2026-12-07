@@ -185,14 +185,18 @@ export async function deleteStoredFile(key: string): Promise<void> {
  */
 export async function ensureBucket(): Promise<void> {
   if (!usingSupabaseStorage()) return;
-  const { data } = await client().storage.listBuckets();
-  if (data?.some((b) => b.name === env.supabase.bucket)) return;
+  try {
+    const { data } = await client().storage.listBuckets();
+    if (data?.some((b) => b.name === env.supabase.bucket)) return;
 
-  const { error } = await client().storage.createBucket(env.supabase.bucket, {
-    public: false,
-    fileSizeLimit: `${env.maxUploadMb}MB`,
-  });
-  if (error && !/already exists/i.test(error.message)) {
-    console.error('[storage] could not create bucket:', error.message);
+    const { error } = await client().storage.createBucket(env.supabase.bucket, {
+      public: false,
+      fileSizeLimit: `${env.maxUploadMb}MB`,
+    });
+    if (error && !/already exists/i.test(error.message)) {
+      console.error('[storage] could not create bucket:', error.message);
+    }
+  } catch (err) {
+    console.error('[storage] bucket check skipped:', (err as Error).message);
   }
 }

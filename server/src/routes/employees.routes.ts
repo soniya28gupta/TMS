@@ -30,6 +30,13 @@ import { notify } from '../services/notification.service';
 export const employeesRouter = Router();
 employeesRouter.use(authenticate);
 
+const OPTIONS_CACHE_TTL_MS = 20_000;
+const employeeOptionsCache = new Map<string, { expiresAt: number; payload: unknown }>();
+
+export function invalidateEmployeeOptionsCache(): void {
+  employeeOptionsCache.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Self-service profile (available to every role)
 // ---------------------------------------------------------------------------
@@ -141,6 +148,7 @@ employeesRouter.post(
     if (body.managerId) await assertCanTouchUser(user, 'employee.read', body.managerId);
 
     await setManager(req.params.id, body.managerId);
+    invalidateEmployeeOptionsCache();
     await auditFromRequest(req, {
       action: 'employee.set_manager',
       entity: 'User',
@@ -171,6 +179,14 @@ employeesRouter.get(
   handler(async (req, res) => {
     const user = currentUser(req);
     const scope = requireScope(user, 'employee.read');
+    const cacheKey = `${scope}:${user.id}`;
+    const now = Date.now();
+    const hit = employeeOptionsCache.get(cacheKey);
+    if (hit && hit.expiresAt > now) {
+      res.json(hit.payload);
+      return;
+    }
+
     const ids = await visibleUserIds(user, scope);
 
     const rows = await prisma.user.findMany({
@@ -186,7 +202,7 @@ employeesRouter.get(
       orderBy: [{ firstName: 'asc' }],
     });
 
-    res.json({
+    const payload = {
       data: rows.map((r) => ({
         id: r.id,
         name: `${r.firstName} ${r.lastName}`,
@@ -194,7 +210,9 @@ employeesRouter.get(
         designation: r.designation,
         department: r.department,
       })),
-    });
+    };
+    employeeOptionsCache.set(cacheKey, { expiresAt: now + OPTIONS_CACHE_TTL_MS, payload });
+    res.json(payload);
   }),
 );
 
@@ -400,6 +418,8 @@ employeesRouter.post(
       meta: { email: created.email, role: role.key },
     });
 
+    invalidateEmployeeOptionsCache();
+
     res.status(201).json({
       data: toUserDto(created),
       // Surfaced once so the admin can hand it over; never stored in plain text.
@@ -491,6 +511,7 @@ employeesRouter.patch(
     }
 
     invalidateAuthUserCache(updated.id);
+    invalidateEmployeeOptionsCache();
     await auditFromRequest(req, {
       action: 'employee.update',
       entity: 'User',
@@ -520,6 +541,7 @@ employeesRouter.post(
     // A deactivated account must lose its live sessions immediately.
     if (body.status !== 'ACTIVE') await revokeAllRefreshTokens(updated.id);
     invalidateAuthUserCache(updated.id);
+    invalidateEmployeeOptionsCache();
 
     await auditFromRequest(req, {
       action: 'employee.status',
@@ -568,6 +590,8 @@ employeesRouter.delete(
     await prisma.task.updateMany({ where: { assigneeId: targetId }, data: { assigneeId: null } });
 
     await prisma.user.delete({ where: { id: targetId } });
+    invalidateAuthUserCache(targetId);
+    invalidateEmployeeOptionsCache();
 
     await auditFromRequest(req, {
       action: 'employee.delete',
