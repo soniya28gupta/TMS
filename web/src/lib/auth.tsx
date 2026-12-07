@@ -35,9 +35,6 @@ const CACHED_PERMS_KEY = 'tms.cachedPermissions';
 
 function getInitialUser(): User | null {
   if (!tokens.access || isTokenExpired(tokens.access)) {
-    if (!tokens.refresh) {
-      tokens.clear();
-    }
     return null;
   }
   try {
@@ -63,10 +60,9 @@ function getInitialPermissions(): Set<string> {
 const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const initialUser = getInitialUser();
-  const [user, setUser] = useState<User | null>(initialUser);
-  const [permissions, setPermissions] = useState<Set<string>>(getInitialPermissions());
-  const [loading, setLoading] = useState(!initialUser && (!!tokens.access || !!tokens.refresh));
+  const [user, setUser] = useState<User | null>(() => getInitialUser());
+  const [permissions, setPermissions] = useState<Set<string>>(() => getInitialPermissions());
+  const [loading, setLoading] = useState(() => !getInitialUser() && (!!tokens.access || !!tokens.refresh));
 
   const loadSession = useCallback(async () => {
     if (!tokens.access && !tokens.refresh) {
@@ -121,8 +117,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onLogout = () => {
-      setUser(null);
-      setPermissions(new Set());
+      setUser((prev) => (prev === null ? prev : null));
+      setPermissions((prev) => (prev.size === 0 ? prev : new Set()));
     };
     window.addEventListener('tms:logout', onLogout);
     return () => window.removeEventListener('tms:logout', onLogout);
