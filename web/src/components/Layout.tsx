@@ -161,13 +161,13 @@ export function Layout() {
         to: '/admin/hierarchy',
         label: 'Org Hierarchy',
         icon: 'users',
-        show: isAdminPortal,
+        show: isAdminPortal && canAny('employee.read.team', 'employee.read.reports', 'employee.read.department', 'employee.read.all'),
       },
       {
         to: '/admin/access-grants',
         label: 'Access Grants',
         icon: 'settings',
-        show: isAdminPortal,
+        show: isAdminPortal && ['SUPER_ADMIN', 'HR_ADMIN', 'MANAGER'].includes(user?.role.key ?? ''),
       },
       {
         to: '/admin/tasks',
@@ -219,7 +219,7 @@ export function Layout() {
         show: canAny('settings.read', 'role.manage', 'org.manage', 'holiday.manage', 'task.recurring.manage'),
       },
     ],
-    [isAdminPortal, canAny, can],
+    [isAdminPortal, canAny, can, user?.role.key],
   );
 
   const showManage = useMemo(() => manage.some((item) => item.show), [manage]);

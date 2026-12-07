@@ -18,6 +18,7 @@
     "db:bootstrap": "tsx prisma/bootstrap.ts",
     "admin:create": "tsx scripts/create-admin.ts",
     "admin:set-email": "tsx scripts/update-admin-email.ts",
+    "accounts:provision": "tsx scripts/provision-accounts.ts",
     "demo:enable": "tsx scripts/enable-demo-accounts.ts",
     "db:reset": "prisma db push --force-reset && tsx prisma/seed.ts",
     "db:studio": "prisma studio",

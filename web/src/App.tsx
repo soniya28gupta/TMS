@@ -108,13 +108,27 @@ export default function App() {
         <Route
           path="admin"
           element={
-            <RequirePermission permissions={['employee.read.team', 'employee.read.department', 'employee.read.all']}>
+            <RequirePermission permissions={['employee.read.team', 'employee.read.reports', 'employee.read.department', 'employee.read.all']}>
               {withPageSuspense(<AdminDashboard />)}
             </RequirePermission>
           }
         />
-        <Route path="admin/access-grants" element={withPageSuspense(<AccessGrants />)} />
-        <Route path="admin/hierarchy" element={withPageSuspense(<OrgHierarchy />)} />
+        <Route
+          path="admin/access-grants"
+          element={
+            <RequirePermission permissions={['employee.deactivate', 'employee.read.reports']}>
+              {withPageSuspense(<AccessGrants />)}
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="admin/hierarchy"
+          element={
+            <RequirePermission permissions={['employee.read.team', 'employee.read.reports', 'employee.read.department', 'employee.read.all']}>
+              {withPageSuspense(<OrgHierarchy />)}
+            </RequirePermission>
+          }
+        />
         <Route
           path="admin/employees"
           element={
