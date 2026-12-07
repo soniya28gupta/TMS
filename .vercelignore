@@ -7,6 +7,8 @@ server/dist
 server/prisma/dev.db
 server/prisma/dev.db-journal
 storage
+mobile
+database-backup
 *.log
 *.zip
 *.tar.gz
